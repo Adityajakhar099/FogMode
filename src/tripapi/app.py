@@ -127,9 +127,72 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     if not leg1_train or not leg2_train:
         return _resp(400, {"error": "leg1.train and leg2.train must be non-empty."})
 
+    provider = str(body.get("provider", "sim")).strip().lower()
+    if provider not in ("sim", "http", "railradar"):
+        return _resp(400, {"error": "provider must be 'sim', 'http', or 'railradar'."})
+
+    # In live RailRadar mode, automatically resolve schedules, platforms, and real route GPS coordinates
+    auto_leg1: Dict[str, Any] = {}
+    auto_leg2: Dict[str, Any] = {}
+    if provider == "railradar":
+        from common.railradar import fetch_train_schedule
+
+        s1 = fetch_train_schedule(leg1_train)
+        s2 = fetch_train_schedule(leg2_train)
+        if s1 and s1.get("halts"):
+            h1_list = s1["halts"]
+            auto_leg1["trainName"] = s1.get("name", "")
+            auto_leg1["origin"] = str(leg1.get("boardingStn") or s1.get("source") or "").strip().upper()
+            h1_trans = next((h for h in h1_list if str(h.get("code", "")).upper() == transfer_stn), None)
+            if h1_trans:
+                if not leg1.get("schedArr") and (h1_trans.get("arrival") or h1_trans.get("departure")):
+                    auto_leg1["schedArr"] = str(h1_trans.get("arrival") or h1_trans.get("departure"))[:5]
+                if h1_trans.get("platform"):
+                    auto_leg1["platform"] = str(h1_trans["platform"])
+                idx_t = h1_list.index(h1_trans)
+                boarding = str(leg1.get("boardingStn") or "").strip().upper()
+                idx_b = next((i for i, h in enumerate(h1_list) if str(h.get("code", "")).upper() == boarding), 0)
+                if idx_b < idx_t:
+                    auto_leg1["boardingStn"] = boarding
+                    auto_leg1["boardingName"] = h1_list[idx_b].get("name", boarding)
+                    auto_leg1["boardingDep"] = str(h1_list[idx_b].get("departure") or h1_list[idx_b].get("arrival") or "")[:5]
+                span1 = h1_list[max(idx_b, idx_t - 3) : idx_t + 1]
+                auto_leg1["routeStations"] = [str(h["code"]).upper() for h in span1 if h.get("code")]
+                auto_leg1["routeCoords"] = {
+                    str(h["code"]).upper(): {"name": h.get("name", h["code"]), "lat": h["lat"], "lon": h["lon"]}
+                    for h in span1
+                    if h.get("code") and h.get("lat") is not None and h.get("lon") is not None
+                }
+        if s2 and s2.get("halts"):
+            h2_list = s2["halts"]
+            auto_leg2["trainName"] = s2.get("name", "")
+            auto_leg2["origin"] = str(s2.get("source") or "").strip().upper()
+            h2_trans = next((h for h in h2_list if str(h.get("code", "")).upper() == transfer_stn), None)
+            h2_dest = next((h for h in h2_list if str(h.get("code", "")).upper() == dest_stn), None)
+            if h2_trans:
+                if not leg2.get("schedDep") and (h2_trans.get("departure") or h2_trans.get("arrival")):
+                    auto_leg2["schedDep"] = str(h2_trans.get("departure") or h2_trans.get("arrival"))[:5]
+                if h2_trans.get("platform"):
+                    auto_leg2["platform"] = str(h2_trans["platform"])
+                idx_t2 = h2_list.index(h2_trans)
+                if idx_t2 == 0:
+                    auto_leg2["originatesAtTransfer"] = True
+                span2 = h2_list[max(0, idx_t2 - 2) : idx_t2 + 1]
+                auto_leg2["routeStations"] = [str(h["code"]).upper() for h in span2 if h.get("code")]
+                auto_leg2["routeCoords"] = {
+                    str(h["code"]).upper(): {"name": h.get("name", h["code"]), "lat": h["lat"], "lon": h["lon"]}
+                    for h in span2
+                    if h.get("code") and h.get("lat") is not None and h.get("lon") is not None
+                }
+            if h2_dest:
+                auto_leg2["destName"] = h2_dest.get("name", dest_stn)
+                auto_leg2["destArr"] = str(h2_dest.get("arrival") or h2_dest.get("departure") or "")[:5]
+
+    eff_sched_arr = str(leg1.get("schedArr") or auto_leg1.get("schedArr") or "14:00").strip()
+    eff_sched_dep = str(leg2.get("schedDep") or auto_leg2.get("schedDep") or "14:45").strip()
     try:
-        arr_min = _parse_hhmm(str(leg1.get("schedArr", "14:00")))
-        dep_min = _parse_hhmm(str(leg2.get("schedDep", "14:45")))
+        arr_min = _parse_hhmm(eff_sched_arr)
+        dep_min = _parse_hhmm(eff_sched_dep)
     except (ValueError, TypeError):
         return _resp(400, {"error": "schedArr and schedDep must be valid HH:MM times (00:00-23:59)."})
 
@@ -178,9 +241,6 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     fog = str(body.get("fog", "dense")).strip().lower()
     if fog not in FOG_PRESETS:
         return _resp(400, {"error": f"fog must be one of: {', '.join(sorted(FOG_PRESETS))}."})
-    provider = str(body.get("provider", "sim")).strip().lower()
-    if provider not in ("sim", "http", "railradar"):
-        return _resp(400, {"error": "provider must be 'sim', 'http', or 'railradar'."})
     raw_scenario = body.get("scenario", "fog_patch")
     if not isinstance(raw_scenario, str) or not _SCENARIO_RE.fullmatch(raw_scenario):
         return _resp(400, {"error": "scenario must contain only letters, digits, underscores, or hyphens."})
@@ -199,19 +259,23 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
             return _resp(400, {"error": "delayCorrelation must be a finite number in [-1, 1]."})
 
     leg1_item: Dict[str, Any] = {
+        **auto_leg1,
         "train": leg1_train,
         "date": leg1_date_str,
-        "schedArr": str(leg1.get("schedArr", "14:00")).strip(),
+        "schedArr": eff_sched_arr,
     }
     if leg1.get("origin"):
         leg1_item["origin"] = str(leg1["origin"]).strip().upper()
+    if leg1.get("boardingStn"):
+        leg1_item["boardingStn"] = str(leg1["boardingStn"]).strip().upper()
     if isinstance(leg1.get("routeStations"), list) and leg1["routeStations"]:
         leg1_item["routeStations"] = [str(s).strip().upper() for s in leg1["routeStations"] if str(s).strip()]
 
     leg2_item: Dict[str, Any] = {
+        **auto_leg2,
         "train": leg2_train,
         "date": leg2_date_str,
-        "schedDep": str(leg2.get("schedDep", "14:45")).strip(),
+        "schedDep": eff_sched_dep,
     }
     if leg2.get("origin"):
         leg2_item["origin"] = str(leg2["origin"]).strip().upper()
@@ -563,7 +627,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             stn = path_params.get("station", "CNB").upper()
             return _resp(200, get_corridor_fog(stn, enable_live=True))
         if method == "GET" and path.startswith("/railradar/train/"):
-            from common.railradar import fetch_train_schedule
+            from common.railradar import fetch_live_train, fetch_train_schedule
 
             tno = str(path_params.get("number", "")).strip()
             if not tno:
@@ -571,6 +635,23 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             sched = fetch_train_schedule(tno)
             if not sched:
                 return _resp(404, {"error": f"Could not fetch live schedule for train {tno}."})
+            qs_params = event.get("queryStringParameters") or {}
+            if str(qs_params.get("live", "")) in ("1", "true"):
+                now_ep = time.time()
+                now_d = datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d")
+                live = fetch_live_train(tno, now_d, sched.get("destination") or "", 0.0, now_ep, now_ep, leg="leg1")
+                if live:
+                    sched = {
+                        **sched,
+                        "liveSummary": {
+                            "delayMin": live.get("delay_min"),
+                            "status": live.get("status"),
+                            "currentStation": live.get("current_station"),
+                            "currentStationName": live.get("current_station_name"),
+                            "speedKmh": live.get("speed_kmh"),
+                            "lastUpdatedAt": live.get("last_updated_at"),
+                        },
+                    }
             return _resp(200, sched)
         if method == "POST" and path == "/trips":
             return _create_trip(body)

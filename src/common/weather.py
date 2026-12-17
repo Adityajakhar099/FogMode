@@ -186,9 +186,18 @@ def get_corridor_fog(
     fallback_fog: str = "dense",
     enable_live: bool = True,
     now_ist: Optional[datetime] = None,
+    station_coords: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Inspect up to 3 stations leading into `transfer_stn` and return the worst-case fog profile."""
-    stations = load_stations()
+    stations = dict(load_stations())
+    if isinstance(station_coords, dict):
+        for scode, sinfo in station_coords.items():
+            if isinstance(sinfo, dict) and sinfo.get("lat") is not None and sinfo.get("lon") is not None:
+                stations[str(scode).strip().upper()] = {
+                    "name": sinfo.get("name") or str(scode).strip().upper(),
+                    "lat": float(sinfo["lat"]),
+                    "lon": float(sinfo["lon"]),
+                }
     if not enable_live:
         return _fallback_weather(fallback_fog, "live_disabled")
     if transfer_stn not in stations:
@@ -303,6 +312,7 @@ def get_route_weather(
     route_stations: Optional[Sequence[str]] = None,
     originates_at_transfer: bool = False,
     prefetched_weather: Optional[Dict[str, Any]] = None,
+    station_coords: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Evaluate route-specific worst-case fog/visibility for a single leg (`leg1` or `leg2`).
 
@@ -327,7 +337,15 @@ def get_route_weather(
             "stationsUnknown": [],
         }
 
-    stations = load_stations()
+    stations = dict(load_stations())
+    if isinstance(station_coords, dict):
+        for scode, sinfo in station_coords.items():
+            if isinstance(sinfo, dict) and sinfo.get("lat") is not None and sinfo.get("lon") is not None:
+                stations[str(scode).strip().upper()] = {
+                    "name": sinfo.get("name") or str(scode).strip().upper(),
+                    "lat": float(sinfo["lat"]),
+                    "lon": float(sinfo["lon"]),
+                }
     prefetched_by_stn: Dict[str, Dict[str, Any]] = {}
     prefetched_seen: set[str] = set()
     prefetched_is_fallback = False

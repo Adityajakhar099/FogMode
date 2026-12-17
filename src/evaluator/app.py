@@ -403,6 +403,18 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     fallback_fog = str(t.get("fog", "dense"))
     leg1_cfg = t.get("leg1") or {}
     leg2_cfg = t.get("leg2") or {}
+    merged_coords: Dict[str, Dict[str, Any]] = {}
+    for cfg in (leg1_cfg, leg2_cfg):
+        rc = cfg.get("routeCoords")
+        if isinstance(rc, dict):
+            for k_c, v_c in rc.items():
+                if isinstance(v_c, dict) and v_c.get("lat") is not None and v_c.get("lon") is not None:
+                    merged_coords[str(k_c).upper()] = {
+                        "name": v_c.get("name", str(k_c).upper()),
+                        "lat": float(v_c["lat"]),
+                        "lon": float(v_c["lon"]),
+                    }
+    extra_weather_kw = {"station_coords": merged_coords} if merged_coords else {}
     if leg1_cfg.get("origin") or leg1_cfg.get("routeStations"):
         weather = get_route_weather(
             transfer_stn_str,
@@ -411,6 +423,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             leg="leg1",
             origin_stn=leg1_cfg.get("origin"),
             route_stations=leg1_cfg.get("routeStations"),
+            **extra_weather_kw,
         )
     else:
         weather = get_corridor_fog(
@@ -430,6 +443,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         route_stations=leg2_cfg.get("routeStations"),
         originates_at_transfer=bool(leg2_cfg.get("originatesAtTransfer", False)),
         prefetched_weather=weather,
+        **extra_weather_kw,
     )
     if use_live_weather:
         fog_level = weather["fogCategory"]
@@ -617,6 +631,28 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "weatherLeg2CoverageWarning": weather_leg2.get("coverageWarning"),
         "leg1Reports": raw1,
         "leg2Reports": raw2,
+        **(
+            {
+                "leg1LiveMeta": {
+                    k: rep1[k]
+                    for k in ("train_name", "platform", "current_station", "current_station_name", "speed_kmh", "last_updated_at")
+                    if rep1.get(k) is not None
+                }
+            }
+            if isinstance(rep1, dict) and any(rep1.get(k) is not None for k in ("current_station", "platform", "train_name"))
+            else {}
+        ),
+        **(
+            {
+                "leg2LiveMeta": {
+                    k: rep2[k]
+                    for k in ("train_name", "platform", "current_station", "current_station_name", "speed_kmh", "last_updated_at")
+                    if rep2.get(k) is not None
+                }
+            }
+            if isinstance(rep2, dict) and any(rep2.get(k) is not None for k in ("current_station", "platform", "train_name"))
+            else {}
+        ),
         "dataSource": data_source,
         "dataKind": data_kind,
         "updatedAt": int(now_epoch),
