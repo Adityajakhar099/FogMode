@@ -32,6 +32,7 @@ export const api = {
   health: () => req("/health"),
   scenarios: () => req("/scenarios"),
   weather: (stn) => req(`/weather/${encodeURIComponent(stn)}`),
+  railradarTrain: (number) => req(`/railradar/train/${encodeURIComponent(number)}`),
   createTrip: (payload) => req("/trips", { method: "POST", body: JSON.stringify(payload) }),
   getTrip: (id) => req(`/trips/${encodeURIComponent(id)}`),
   patchTrip: (id, payload) => req(`/trips/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),

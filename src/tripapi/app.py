@@ -179,8 +179,8 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     if fog not in FOG_PRESETS:
         return _resp(400, {"error": f"fog must be one of: {', '.join(sorted(FOG_PRESETS))}."})
     provider = str(body.get("provider", "sim")).strip().lower()
-    if provider not in ("sim", "http"):
-        return _resp(400, {"error": "provider must be 'sim' or 'http'."})
+    if provider not in ("sim", "http", "railradar"):
+        return _resp(400, {"error": "provider must be 'sim', 'http', or 'railradar'."})
     raw_scenario = body.get("scenario", "fog_patch")
     if not isinstance(raw_scenario, str) or not _SCENARIO_RE.fullmatch(raw_scenario):
         return _resp(400, {"error": "scenario must contain only letters, digits, underscores, or hyphens."})
@@ -278,7 +278,12 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
 
     # Create per-trip EventBridge Scheduler heartbeat (auto-deletes on completion)
     end_utc = now_utc + timedelta(hours=6)
-    rate_expr = "rate(1 minute)" if provider == "sim" else "rate(5 minutes)"
+    if provider == "sim":
+        rate_expr = "rate(1 minute)"
+    elif provider == "railradar":
+        rate_expr = "rate(10 minutes)"
+    else:
+        rate_expr = "rate(5 minutes)"
     scheduler.create_schedule(
         Name=f"fog-{trip_id}",
         GroupName="default",
@@ -378,6 +383,26 @@ def _lookup_recommendations(t: Dict[str, Any]) -> RecommendationResult:
         )
     cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(float(mu), float(sd))
     uncertain = str(t.get("uncertaintyLevel", "")) in ("HIGH", "INSUFFICIENT_DATA")
+    if str(t.get("provider", "sim")) == "railradar":
+        from common.railradar import fetch_trains_between
+
+        live_opts = fetch_trains_between(
+            stn,
+            dest,
+            eta_min_of_day=cautious_arr,
+            mct_min=float(t["mctMin"]),
+            exclude_train=str(t["leg2"]["train"]),
+            k=3,
+        )
+        if live_opts:
+            return RecommendationResult(
+                options=live_opts,
+                station=stn,
+                destination=dest,
+                coverageStatus="LIVE_RAILRADAR",
+                explanation=f"Real connecting trains from {stn} to {dest} via RailRadar schedule.",
+                warnings=["Verify live seat availability and platform changes on official IRCTC/NTES channels."],
+            )
     return recommend_services(
         TIMETABLE,
         stn,
@@ -537,6 +562,16 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         if method == "GET" and path.startswith("/weather/"):
             stn = path_params.get("station", "CNB").upper()
             return _resp(200, get_corridor_fog(stn, enable_live=True))
+        if method == "GET" and path.startswith("/railradar/train/"):
+            from common.railradar import fetch_train_schedule
+
+            tno = str(path_params.get("number", "")).strip()
+            if not tno:
+                return _resp(400, {"error": "Train number is required."})
+            sched = fetch_train_schedule(tno)
+            if not sched:
+                return _resp(404, {"error": f"Could not fetch live schedule for train {tno}."})
+            return _resp(200, sched)
         if method == "POST" and path == "/trips":
             return _create_trip(body)
         if method == "GET" and "id" in path_params and not path.endswith("/tick"):

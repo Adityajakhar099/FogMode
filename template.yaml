@@ -20,6 +20,7 @@ Globals:
         SNAPSHOTS_TABLE: !Ref SnapshotsTable
         TIMETABLE_TABLE: !Ref TimetableTable
         ALERT_TOPIC_ARN: !Ref AlertTopic
+        RAILRADAR_SSM_PARAM: /fogmode/railradar_api_key
 
 Resources:
   HttpApi:
@@ -138,6 +139,9 @@ Resources:
             - Effect: Allow
               Action: scheduler:DeleteSchedule
               Resource: !Sub 'arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/fog-*'
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/fogmode/railradar_api_key'
 
   EvaluatorLogGroup:
     Type: AWS::Logs::LogGroup
@@ -199,6 +203,9 @@ Resources:
             - Effect: Allow
               Action: lambda:InvokeFunction
               Resource: !GetAtt EvaluatorFunction.Arn
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/fogmode/railradar_api_key'
       Events:
         Health:
           Type: HttpApi
@@ -209,6 +216,9 @@ Resources:
         Weather:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: '/weather/{station}', Method: GET }
+        RailRadarTrain:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/railradar/train/{number}', Method: GET }
         CreateTrip:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: /trips, Method: POST }

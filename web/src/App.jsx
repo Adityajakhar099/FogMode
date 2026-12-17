@@ -67,11 +67,14 @@ export default function App() {
     destStn: "PRYJ",
     profile: "normal",
     fog: "dense",
+    provider: "railradar",
     scenario: "fog_patch",
     email: "",
-    useLiveWeather: false,
+    useLiveWeather: true,
     leg2OriginatesAtTransfer: false
   });
+  const [fetchingSched, setFetchingSched] = useState(false);
+  const [schedNote, setSchedNote] = useState("");
 
   const [tripId, setTripId] = useState(null);
   const [subStatus, setSubStatus] = useState(null);
@@ -223,7 +226,7 @@ export default function App() {
         destStn: form.destStn,
         profile: form.profile,
         fog: form.fog,
-        provider: "sim",
+        provider: form.provider,
         scenario: form.scenario,
         useLiveWeather: form.useLiveWeather
       });
@@ -235,6 +238,43 @@ export default function App() {
       setError(err.message);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleFetchRealSchedules = async () => {
+    setFetchingSched(true);
+    setSchedNote("");
+    setError("");
+    try {
+      const [s1, s2] = await Promise.all([
+        api.railradarTrain(form.leg1Train.trim()).catch(() => null),
+        api.railradarTrain(form.leg2Train.trim()).catch(() => null)
+      ]);
+      const stn = form.transferStn.toUpperCase();
+      const h1 = s1?.halts?.find((h) => String(h.code || "").toUpperCase() === stn);
+      const h2 = s2?.halts?.find((h) => String(h.code || "").toUpperCase() === stn);
+      const updates = {};
+      const notes = [];
+      if (h1?.arrival || h1?.departure) {
+        updates.schedArr = (h1.arrival || h1.departure).slice(0, 5);
+        notes.push(`${s1.name || form.leg1Train} arrives ${stn} at ${updates.schedArr}`);
+      } else if (s1) {
+        notes.push(`Train ${form.leg1Train} (${s1.name}) does not halt at ${stn}`);
+      }
+      if (h2?.departure || h2?.arrival) {
+        updates.schedDep = (h2.departure || h2.arrival).slice(0, 5);
+        notes.push(`${s2.name || form.leg2Train} departs ${stn} at ${updates.schedDep}`);
+      } else if (s2) {
+        notes.push(`Train ${form.leg2Train} (${s2.name}) does not halt at ${stn}`);
+      }
+      if (Object.keys(updates).length > 0) {
+        setForm((prev) => ({ ...prev, ...updates }));
+      }
+      setSchedNote(notes.join(" · ") || "Could not find halt timings for those train numbers.");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setFetchingSched(false);
     }
   };
 
@@ -481,23 +521,56 @@ export default function App() {
                       <option value="dense">Dense Fog (&lt;200m)</option>
                     </select>
                   </label>
-                  <label>
-                    Demo Scenario
+                  <label style={{ gridColumn: "1 / -1" }}>
+                    Tracking Mode
                     <select
-                      value={form.scenario}
-                      onChange={(e) => setForm({ ...form, scenario: e.target.value })}
+                      value={form.provider}
+                      onChange={(e) => {
+                        const nextProv = e.target.value;
+                        setForm({
+                          ...form,
+                          provider: nextProv,
+                          useLiveWeather: nextProv === "railradar"
+                        });
+                      }}
                     >
-                      {scenarios.length > 0 ? (
-                        scenarios.map((sc) => (
-                          <option key={sc.name} value={sc.name}>
-                            {sc.title}
-                          </option>
-                        ))
-                      ) : (
-                        <option value="fog_patch">Fog Patch (Silent Feed)</option>
-                      )}
+                      <option value="railradar">Live Real-Time Trains (RailRadar + Open-Meteo)</option>
+                      <option value="sim">Simulated Demo Scenarios (Fast-Forward Replay)</option>
                     </select>
                   </label>
+                  {form.provider === "railradar" && (
+                    <div style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={handleFetchRealSchedules}
+                        disabled={fetchingSched}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />{" "}
+                        {fetchingSched ? "Fetching Live Schedule..." : `Auto-Fill Real Timings at ${form.transferStn}`}
+                      </button>
+                      {schedNote && <span className="muted">{schedNote}</span>}
+                    </div>
+                  )}
+                  {form.provider === "sim" && (
+                    <label>
+                      Demo Scenario
+                      <select
+                        value={form.scenario}
+                        onChange={(e) => setForm({ ...form, scenario: e.target.value })}
+                      >
+                        {scenarios.length > 0 ? (
+                          scenarios.map((sc) => (
+                            <option key={sc.name} value={sc.name}>
+                              {sc.title}
+                            </option>
+                          ))
+                        ) : (
+                          <option value="fog_patch">Fog Patch (Silent Feed)</option>
+                        )}
+                      </select>
+                    </label>
+                  )}
                   <label style={{ gridColumn: "1 / -1" }}>
                     Alert Email (AWS SNS — optional)
                     <input

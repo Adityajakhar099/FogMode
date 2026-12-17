@@ -166,7 +166,42 @@ class HttpProvider(StatusProvider):
             return None
 
 
+class RailRadarProvider(StatusProvider):
+    """Real-time Indian Railways tracking adapter powered by RailRadar API."""
+
+    def clock(self, trip: Dict[str, Any], now_epoch: float) -> Tuple[float, Dict[str, Any]]:
+        origin = float(trip.get("originEpoch", now_epoch))
+        return max(0.0, (now_epoch - origin) / 60.0), {}
+
+    def fetch(
+        self,
+        train_no: str,
+        date: str,
+        transfer_stn: str,
+        now_min: float,
+        trip: Dict[str, Any],
+        leg: str = "leg1",
+    ) -> Optional[Dict[str, Any]]:
+        import time as _time
+        from common.railradar import fetch_live_train
+
+        origin = float(trip.get("originEpoch", _time.time()))
+        now_epoch = origin + now_min * 60.0
+        return fetch_live_train(
+            train_no=train_no,
+            date_str=date,
+            transfer_stn=transfer_stn,
+            now_min=now_min,
+            now_epoch=now_epoch,
+            origin_epoch=origin,
+            leg=leg,
+        )
+
+
 def get_provider(trip: Dict[str, Any]) -> StatusProvider:
-    if trip.get("provider", "sim") == "http":
+    prov = trip.get("provider", "sim")
+    if prov == "railradar":
+        return RailRadarProvider()
+    if prov == "http":
         return HttpProvider()
     return SimulatorProvider(trip.get("scenario", "fog_patch"))
