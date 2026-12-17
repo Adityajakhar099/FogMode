@@ -204,6 +204,7 @@ select:focus {
 .risk-banner {
   border-radius: 12px;
   padding: 18px 20px;
+  background: linear-gradient(135deg, #475569, #334155);
   color: #fff;
   display: flex;
   flex-wrap: wrap;
@@ -213,10 +214,12 @@ select:focus {
   margin-bottom: 14px;
 }
 
+.risk-UNKNOWN { background: linear-gradient(135deg, #475569, #334155); }
 .risk-SAFE { background: linear-gradient(135deg, #1b7a50, #27a26b); }
 .risk-WATCH { background: linear-gradient(135deg, #c27206, #e59412); }
 .risk-AT_RISK { background: linear-gradient(135deg, #cc4b12, #ea6828); }
 .risk-CRITICAL { background: linear-gradient(135deg, #a61e1e, #d63636); }
+.risk-DISRUPTED { background: linear-gradient(135deg, #7f1d1d, #450a0a); }
 
 .risk-pct {
   font-size: 2.6rem;
@@ -292,6 +295,11 @@ select:focus {
 .badge.danger {
   background: #fee2e2;
   color: #991b1b;
+}
+
+.badge.neutral {
+  background: #e2e8f0;
+  color: #1e293b;
 }
 
 .option-item,

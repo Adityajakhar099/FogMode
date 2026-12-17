@@ -4,8 +4,24 @@ from __future__ import annotations
 import json
 import os
 import urllib.request
+from math import isfinite
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+
+from common.fogmode_risk import normalize_train_status
+
+
+def _reject_non_finite_constant(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {val}")
+
+
+def _finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be numeric, not bool")
+    f = float(val)
+    if not isfinite(f):
+        raise ValueError(f"{name} must be finite")
+    return f
 
 SCENARIO_DIR = Path(__file__).resolve().parents[1] / "scenarios"
 
@@ -60,19 +76,29 @@ class SimulatorProvider(StatusProvider):
     ) -> Optional[Dict[str, Any]]:
         if leg == "leg1" and trip.get("dropFeed"):
             return None
+        if leg == "leg2" and trip.get("dropFeedLeg2"):
+            return None
 
         key = "reports" if leg == "leg1" else "leg2Reports"
         visible = [r for r in self.scenario.get(key, []) if r["t"] <= now_min]
         if not visible:
             return None
         r = visible[-1]
-        return {
+        delay = float(r["delay"]) if r.get("delay") is not None else None
+        run_left = float(r["runLeft"]) if r.get("runLeft") is not None else None
+        rep: Dict[str, Any] = {
             "t_min": float(r["t"]),
-            "delay_min": float(r["delay"]),
-            "run_left_min": float(r["runLeft"]),
+            "delay_min": delay,
+            "run_left_min": run_left,
+            "status": normalize_train_status(r.get("status"), has_delay=delay is not None),
             "source": f"simulator:{self.scenario['name']}",
             "kind": "simulated",
         }
+        if r.get("terminatedAt") is not None:
+            rep["terminated_at"] = str(r["terminatedAt"]).upper()
+        if r.get("terminatedBeforeTransfer") is not None:
+            rep["terminated_before_transfer"] = bool(r["terminatedBeforeTransfer"])
+        return rep
 
 
 class HttpProvider(StatusProvider):
@@ -105,14 +131,27 @@ class HttpProvider(StatusProvider):
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return {
-                "t_min": float(data.get("t_min", now_min)),
-                "delay_min": float(data["delay_min"]),
-                "run_left_min": float(data.get("run_left_min", 60.0)),
+                data = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_constant)
+            if not isinstance(data, dict):
+                return None
+            delay = _finite_float(data["delay_min"], "delay_min") if data.get("delay_min") is not None else None
+            run_left = _finite_float(data["run_left_min"], "run_left_min") if data.get("run_left_min") is not None else None
+            raw_t = data.get("t_min")
+            t_min = _finite_float(now_min if raw_t is None else raw_t, "t_min")
+            status = normalize_train_status(data.get("status"), has_delay=delay is not None)
+            rep: Dict[str, Any] = {
+                "t_min": t_min,
+                "delay_min": delay,
+                "run_left_min": run_left,
+                "status": status,
                 "source": "http-provider",
                 "kind": data.get("kind", "observed"),
             }
+            if data.get("terminated_at") is not None:
+                rep["terminated_at"] = str(data["terminated_at"]).upper()
+            if data.get("terminated_before_transfer") is not None:
+                rep["terminated_before_transfer"] = bool(data["terminated_before_transfer"])
+            return rep
         except Exception:
             # Degrade gracefully: staleness widens sigma instead of crashing
             return None

@@ -4,50 +4,119 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 HEADLINES = {
+    "UNKNOWN": "Train status unavailable — verify live updates",
     "WATCH": "Keep an eye on your connection",
     "AT_RISK": "Your connection is at risk",
-    "CRITICAL": "You will very likely miss your connection",
+    "CRITICAL": "Your connection is at high risk",
+    "DISRUPTED": "Your journey is disrupted",
     "SAFE": "All clear — your connection looks achievable",
+}
+
+DISRUPTION_LABELS = {
+    "leg1_cancelled": "Feeder train has been cancelled.",
+    "leg2_cancelled": "Connecting train has been cancelled.",
+    "leg1_short_terminated": "Feeder train is short-terminated before reaching the transfer station.",
+    "leg2_short_terminated": "Connecting train is short-terminated and cannot be confirmed to complete your onward journey.",
+    "both_trains_cancelled": "Both the feeder and connecting trains have been cancelled.",
+    "both_trains_short_terminated": "Both the feeder and connecting trains are short-terminated.",
+    "leg1_cancelled_and_leg2_short_terminated": (
+        "Feeder train is cancelled and the connecting train is short-terminated."
+    ),
+    "leg1_short_terminated_and_leg2_cancelled": (
+        "Feeder train is short-terminated before the transfer station and the connecting train is cancelled."
+    ),
 }
 
 
 def render_alert(
     trip: Dict[str, Any],
     state: str,
-    p: float,
+    p: Optional[float],
     why: str,
-    mu_feeder: float,
-    stale_min: float,
+    mu_feeder: Optional[float],
+    stale_min: Optional[float],
     options: List[Dict[str, Any]],
     mu_conn: Optional[float] = None,
     visibility_m: Optional[float] = None,
+    disruption_reason: Optional[str] = None,
+    conditional_on_leg2_schedule: bool = False,
+    uncertainty_level: Optional[str] = None,
+    status_unknown: bool = False,
+    recommendation_note: Optional[str] = None,
 ) -> Tuple[str, str]:
-    pct = round(p * 100)
     head = HEADLINES.get(state, "Connection update")
-    subject = f"Fog Mode: {head} ({pct}%)"
+    if state == "DISRUPTED":
+        subject = f"Fog Mode: {head} (DISRUPTED)"
+    elif p is not None:
+        pct = round(p * 100)
+        subject = f"Fog Mode: {head} ({pct}%)"
+    else:
+        subject = f"Fog Mode: {head}"
 
     buffer_min = round(float(trip["gapMin"]) - float(trip["mctMin"]))
-    lines = [
-        f"{head} ({pct}% chance of missing).",
-        (
-            f"Feeder train {trip['leg1']['train']} is expected ~{round(mu_feeder)} min late "
-            f"at {trip['transferStn']}; your planned buffer is ~{buffer_min} min. "
-            f"(Last update {round(stale_min)} min ago.)"
-        ),
-    ]
-    if mu_conn is not None and mu_conn > 0:
+    stale_text = f"Last update {round(stale_min)} min ago." if stale_min is not None else "Update age unavailable."
+    lines: List[str] = []
+
+    if state == "DISRUPTED":
+        lines.append(f"{head}.")
+        lines.append(
+            DISRUPTION_LABELS.get(
+                disruption_reason or "",
+                "An operational disruption affects one or more trains on your itinerary.",
+            )
+        )
+        lines.append(f"({stale_text})")
+    else:
+        score_text = f"uncalibrated risk score {round(p * 100)}%" if p is not None else "risk score unavailable"
+        lines.append(f"{head} ({score_text}).")
+        if mu_feeder is not None:
+            lines.append(
+                f"Feeder train {trip['leg1']['train']} is expected ~{round(mu_feeder)} min late "
+                f"at {trip['transferStn']}; your planned buffer is ~{buffer_min} min. "
+                f"({stale_text})"
+            )
+        else:
+            lines.append(
+                f"Feeder train {trip['leg1']['train']} delay estimate is currently unavailable. "
+                f"({stale_text})"
+            )
+
+    if mu_conn is not None and mu_conn > 0 and state != "DISRUPTED":
         lines.append(
             f"Connecting train {trip['leg2']['train']} is also estimated ~{round(mu_conn)} min late, "
-            "which is factored into this probability."
+            "which is factored into this score."
         )
+    elif conditional_on_leg2_schedule and state != "DISRUPTED":
+        lines.append(
+            f"Note: live status for connecting train {trip['leg2']['train']} is unavailable; "
+            "this score is conditional on scheduled departure."
+        )
+    if uncertainty_level in ("HIGH", "INSUFFICIENT_DATA") and state != "DISRUPTED":
+        lines.append(f"Uncertainty is currently {uncertainty_level.replace('_', ' ').lower()}.")
     if visibility_m is not None:
         lines.append(f"Route forecast visibility ahead: ~{round(visibility_m)} m ({trip.get('fog', 'dense')} fog).")
+    if status_unknown or why.startswith("train operational status unknown"):
+        lines.append(
+            "Operational status for at least one train is currently unknown. "
+            "Do not assume the train is running on schedule — verify live status officially."
+        )
     if why.startswith("feed silent"):
         lines.append("Train updates have been silent for 45+ minutes, so this estimate is less certain.")
-    if state in ("AT_RISK", "CRITICAL") and options:
-        summary = "; ".join(
-            f"{o['depLabel']} {o['name']} (wait {o['waitMin']} min)" for o in options
-        )
-        lines.append(f"Next options from {trip['transferStn']}: {summary}")
-    lines.append("Advisory only — verify live status and seat availability on official railway channels.")
+    if state in ("AT_RISK", "CRITICAL", "DISRUPTED"):
+        if options:
+            parts = []
+            for o in options:
+                tag = "unverified" if not o.get("statusVerified") else "verified"
+                if o.get("isDemoData"):
+                    tag = f"demo, {tag}"
+                margin = o.get("marginStatus")
+                margin_str = f", {margin.lower()} margin" if margin else ""
+                parts.append(f"{o['depLabel']} {o['name']} (wait {o['waitMin']} min{margin_str}; {tag})")
+            lines.append(f"Next options from {trip['transferStn']}: {'; '.join(parts)}")
+        elif recommendation_note:
+            lines.append(recommendation_note)
+    lines.append(
+        "Advisory only (uncalibrated heuristic score, not a calibrated probability) — "
+        "verify live status and seat availability on official railway channels."
+    )
     return subject, "\n".join(lines)

@@ -160,7 +160,7 @@ export default function App() {
         email: form.email.trim(),
         leg1: {
           train: form.leg1Train,
-          date: new Date().toISOString().slice(0, 10),
+          date: new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }),
           schedArr: form.schedArr
         },
         leg2: {
@@ -241,14 +241,22 @@ export default function App() {
   const snapshots = data?.snapshots || [];
   const alerts = data?.alerts || [];
   const options = data?.options || [];
+  const recommendations = data?.recommendations || null;
 
   const chartData = snapshots.map((s) => ({
     time: fmtClock(s.nowMin),
-    pct: Math.round(Number(s.p || 0) * 100),
-    delay: Number(s.delayMin || 0),
+    pct: s.p != null ? Math.round(Number(s.p) * 100) : null,
+    delay: s.delayMin != null ? Number(s.delayMin) : null,
     state: s.state,
     alert: s.alert
   }));
+
+  const rawScore = trip ? (trip.riskScore ?? trip.lastP) : null;
+  const scorePct = rawScore != null ? Math.round(Number(rawScore) * 100) : null;
+  const scoreRange = Array.isArray(trip?.riskScoreRange) && trip.riskScoreRange.length === 2
+    ? `${Math.round(Number(trip.riskScoreRange[0]) * 100)}–${Math.round(Number(trip.riskScoreRange[1]) * 100)}%`
+    : null;
+  const tripState = String(trip?.state || "UNKNOWN");
 
   const selectedScenarioObj = scenarios.find((s) => s.name === form.scenario);
 
@@ -339,6 +347,23 @@ export default function App() {
                       onChange={(e) => setForm({ ...form, schedDep: e.target.value })}
                       required
                     />
+                  </label>
+                  <label>
+                    Destination Station
+                    <select
+                      value={form.destStn}
+                      onChange={(e) => setForm({ ...form, destStn: e.target.value })}
+                    >
+                      {Object.keys(stations).length > 0 ? (
+                        Object.entries(stations).map(([code, st]) => (
+                          <option key={code} value={code}>
+                            {code} — {st.name}
+                          </option>
+                        ))
+                      ) : (
+                        <option value="PRYJ">PRYJ — Prayagraj Junction</option>
+                      )}
+                    </select>
                   </label>
                   <label>
                     Platform-Change Pace
@@ -450,8 +475,9 @@ export default function App() {
               )}
 
               <div className="disclaimer">
-                Fog Mode combines probabilistic delay drift, staleness-growing uncertainty, independent leg-2
-                monitoring, and AWS EventBridge + SNS proactive alerts.
+                Fog Mode combines heuristic delay drift, staleness-growing uncertainty, independent leg-2
+                monitoring, and AWS EventBridge + SNS proactive alerts. Risk scores are uncalibrated heuristics,
+                not calibrated probabilities.
               </div>
             </section>
           </div>
@@ -468,19 +494,25 @@ export default function App() {
             )}
 
             {/* Live Risk Banner */}
-            <div className={`risk-banner risk-${trip.state || "SAFE"}`}>
+            <div className={`risk-banner risk-${tripState}`}>
               <div>
                 <div className="risk-state">
-                  Connection Status · {String(trip.state || "SAFE").replace("_", " ")}
+                  Connection Status · {tripState.replace("_", " ")}
                 </div>
-                <div className="risk-pct">{Math.round(Number(trip.lastP || 0) * 100)}%</div>
+                <div className="risk-pct">
+                  {tripState === "DISRUPTED" ? "DISRUPTED" : scorePct != null ? `${scorePct}%` : "N/A"}
+                </div>
                 <div style={{ fontSize: "0.9rem", opacity: 0.95 }}>
-                  probability of missing train {trip.leg2?.train} at {trip.transferStn}
+                  {tripState === "DISRUPTED"
+                    ? `Operational disruption (${String(trip.disruptionReason || "check live status").replace(/_/g, " ")})`
+                    : scorePct != null
+                      ? `uncalibrated risk score (not a calibrated probability) · train ${trip.leg2?.train} at ${trip.transferStn}${scoreRange ? ` · band ${scoreRange}` : ""}`
+                      : "Risk score unavailable — insufficient or unknown live status"}
                 </div>
               </div>
               <div style={{ textAlign: "right" }}>
                 <div style={{ fontWeight: 700, fontSize: "1rem" }}>
-                  Train {trip.leg1?.train} → {trip.transferStn} → Train {trip.leg2?.train}
+                  Train {trip.leg1?.train} → {trip.transferStn} → Train {trip.leg2?.train}{trip.destStn ? ` (${trip.destStn})` : ""}
                 </div>
                 <div style={{ fontSize: "0.85rem", opacity: 0.92 }}>
                   Clock: {fmtClock(trip.simNowMin)} · Scenario: {trip.scenario} · Status: {trip.status}
@@ -488,9 +520,17 @@ export default function App() {
                 <div style={{ marginTop: 6, display: "flex", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
                   <span className="badge">{trip.dataKind || "simulated"}</span>
                   <span className="badge">{trip.dataSource || "simulator"}</span>
-                  {Number(trip.staleMin || 0) >= 45 && (
+                  {trip.uncertaintyLevel && (
+                    <span className="badge neutral">
+                      Uncertainty: {String(trip.uncertaintyLevel).replace(/_/g, " ")}
+                    </span>
+                  )}
+                  {trip.confidence && (
+                    <span className="badge neutral">Confidence: {trip.confidence}</span>
+                  )}
+                  {trip.staleMin != null && Number(trip.staleMin) >= 45 && (
                     <span className="badge danger">
-                      <AlertTriangle size={12} /> Feed silent {Math.round(trip.staleMin)}m
+                      <AlertTriangle size={12} /> Feed silent {Math.round(Number(trip.staleMin))}m
                     </span>
                   )}
                 </div>
@@ -541,8 +581,16 @@ export default function App() {
               <div className="metric">
                 <div className="k">Feeder Expected Delay</div>
                 <div className="v">
-                  +{Math.round(Number(trip.mu || 0))}m{" "}
-                  <span className="muted">(±{Math.round(Number(trip.sigma || 0))}m)</span>
+                  {trip.mu != null ? (
+                    <>
+                      {Number(trip.mu) >= 0 ? "+" : ""}{Math.round(Number(trip.mu))}m{" "}
+                      <span className="muted">
+                        ({trip.sigma != null ? `±${Math.round(Number(trip.sigma))}m` : "±N/A"})
+                      </span>
+                    </>
+                  ) : (
+                    <span className="muted">Unavailable</span>
+                  )}
                 </div>
               </div>
               <div className="metric">
@@ -554,13 +602,37 @@ export default function App() {
               <div className="metric">
                 <div className="k">Connecting Train Delay</div>
                 <div className="v">
-                  {Number(trip.muConn || 0) > 0 ? `+${Math.round(Number(trip.muConn))} min` : "On schedule (0m)"}
+                  {trip.muConn == null ? (
+                    <span className="muted">
+                      {trip.leg2DataStatus === "UNKNOWN_STATUS" ? "Status unknown" : "Unavailable"}
+                    </span>
+                  ) : trip.leg2DataStatus === "STALE" ? (
+                    <span className="muted">
+                      Stale ({Math.round(Number(trip.muConn)) >= 0 ? "+" : ""}
+                      {Math.round(Number(trip.muConn))}m last report)
+                    </span>
+                  ) : trip.leg2DataStatus === "CONFIRMED_ON_TIME" && Math.round(Number(trip.muConn)) === 0 ? (
+                    "Confirmed on schedule (0m)"
+                  ) : Number(trip.muConn) < 0 ? (
+                    `Early (${Math.round(Number(trip.muConn))}m)`
+                  ) : Number(trip.muConn) > 0 ? (
+                    `+${Math.round(Number(trip.muConn))} min`
+                  ) : (
+                    <span className="muted">On schedule (unverified)</span>
+                  )}
                 </div>
               </div>
               <div className="metric">
                 <div className="k">Data Freshness</div>
-                <div className="v" style={{ color: Number(trip.staleMin || 0) >= 45 ? "#c92a2a" : "#0B1F3A" }}>
-                  {Math.round(Number(trip.staleMin || 0))} min old
+                <div
+                  className="v"
+                  style={{
+                    color: trip.staleMin != null && Number(trip.staleMin) >= 45 ? "#c92a2a" : "#0B1F3A"
+                  }}
+                >
+                  {trip.staleMin != null ? `${Math.round(Number(trip.staleMin))} min old` : (
+                    <span className="muted">Unavailable</span>
+                  )}
                 </div>
               </div>
               <div className="metric">
@@ -571,22 +643,25 @@ export default function App() {
 
             <div className="grid-2">
               <div>
-                {/* Probability Chart */}
+                {/* Risk Score Chart */}
                 <section className="card">
-                  <h2>Missed-Connection Probability Over Time</h2>
+                  <h2>Uncalibrated Connection-Risk Score Over Time</h2>
                   <div style={{ width: "100%", height: 250 }}>
                     <ResponsiveContainer>
                       <AreaChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
                         <CartesianGrid strokeDasharray="3 3" stroke="#e2e9f4" />
                         <XAxis dataKey="time" fontSize={12} />
                         <YAxis domain={[0, 100]} unit="%" fontSize={12} />
-                        <Tooltip formatter={(v) => [`${v}%`, "P(miss)"]} />
+                        <Tooltip
+                          formatter={(v) => [v != null ? `${v}%` : "Unavailable", "Risk score (uncalibrated)"]}
+                        />
                         <ReferenceLine y={20} stroke="#d9820b" strokeDasharray="4 4" />
                         <ReferenceLine y={50} stroke="#e05a1f" strokeDasharray="4 4" />
                         <ReferenceLine y={80} stroke="#c92a2a" strokeDasharray="4 4" />
                         <Area
                           type="monotone"
                           dataKey="pct"
+                          connectNulls={false}
                           stroke="#0B57D0"
                           strokeWidth={2.5}
                           fill="#dbeafe"
@@ -649,33 +724,66 @@ export default function App() {
                 {/* Next 3 Connecting Services */}
                 <section className="card">
                   <h2>
-                    <Train size={18} color="#0B57D0" /> Next Catchable Services from {trip.transferStn}
+                    <Train size={18} color="#0B57D0" /> Next Candidate Services from {trip.transferStn}
+                    {trip.destStn ? ` → ${trip.destStn}` : ""}
                   </h2>
-                  {Number(trip.lastP || 0) >= 0.5 && (
-                    <div className="badge danger" style={{ marginBottom: 10 }}>
-                      Original train {trip.leg2?.train} is likely missed — backup options below
+                  {(tripState === "DISRUPTED" || tripState === "UNKNOWN" || rawScore == null || Number(rawScore) >= 0.5) && (
+                    <div
+                      className={`badge ${tripState === "DISRUPTED" || (rawScore != null && Number(rawScore) >= 0.5) ? "danger" : "warn"}`}
+                      style={{ marginBottom: 10 }}
+                    >
+                      {tripState === "DISRUPTED"
+                        ? "Journey disrupted — review backup options and verify live status"
+                        : rawScore == null || tripState === "UNKNOWN"
+                          ? "Risk score or train status is unavailable — check backup options and verify officially"
+                          : `Original train ${trip.leg2?.train} has elevated risk score — backup options below`}
+                    </div>
+                  )}
+                  {recommendations?.warnings?.length > 0 && (
+                    <div className="muted" style={{ fontSize: "0.78rem", marginBottom: 8 }}>
+                      {recommendations.warnings.map((w, i) => (
+                        <div key={i}>• {w}</div>
+                      ))}
                     </div>
                   )}
                   {options.length > 0 ? (
                     options.map((opt) => (
-                      <div key={opt.train} className="option-item">
+                      <div key={`${opt.train}-${opt.depMin}-${opt.dayOffset ?? 0}`} className="option-item">
                         <div>
                           <div style={{ fontWeight: 700, color: "#0B1F3A" }}>
                             {opt.depLabel} · {opt.train} {opt.name}
                           </div>
                           <div className="muted">
-                            Towards {opt.destination} · {opt.kind}
+                            Towards {opt.destination} · {opt.isDemoData ? "demo timetable" : opt.kind}
+                            {opt.estimatedDelayMin != null && opt.estimatedDelayMin > 0
+                              ? ` · est. +${Math.round(opt.estimatedDelayMin)}m delay`
+                              : ""}
+                          </div>
+                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                            <span className={`badge ${opt.statusVerified ? "" : "warn"}`}>
+                              {opt.statusVerified ? "Status verified" : opt.statusStale ? "Status stale" : "Unverified status"}
+                            </span>
+                            {opt.marginStatus && (
+                              <span className={`badge ${opt.marginStatus === "TIGHT" ? "warn" : "neutral"}`}>
+                                {opt.marginStatus === "TIGHT" ? "Tight margin" : "Comfortable margin"}
+                              </span>
+                            )}
+                            {opt.dataConfidence && (
+                              <span className="badge neutral">{opt.dataConfidence} confidence</span>
+                            )}
                           </div>
                         </div>
                         <span className="badge">Wait ~{opt.waitMin}m</span>
                       </div>
                     ))
                   ) : (
-                    <p className="muted">No later curated departures found for {trip.transferStn}.</p>
+                    <p className="muted">
+                      {recommendations?.explanation || `No curated later departures found for ${trip.transferStn}.`}
+                    </p>
                   )}
                   <div className="disclaimer">
-                    Ranked using cautious 80th-percentile arrival ETA + transfer time. Confirm seat availability on
-                    official railway channels.
+                    Ranked by destination match, transfer margin (MCT {trip.mctMin}m + safety margin), confidence,
+                    and departure time. Demo timetable coverage is partial — confirm live status and seats officially.
                   </div>
                 </section>
 
@@ -689,12 +797,13 @@ export default function App() {
                       <div key={idx} className="alert-item">
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                           <strong>
-                            {fmtClock(a.nowMin)} · {String(a.state).replace("_", " ")} ({Math.round(a.p * 100)}%)
+                            {fmtClock(a.nowMin)} · {String(a.state).replace("_", " ")} (
+                            {a.p != null ? `${Math.round(Number(a.p) * 100)}%` : "N/A"})
                           </strong>
-                          <span className="badge warn">SNS Sent</span>
+                          <span className="badge warn">Alert Logged</span>
                         </div>
                         <div className="muted" style={{ marginTop: 2 }}>
-                          Reason: {a.why} · Feed age: {Math.round(a.staleMin || 0)}m
+                          Reason: {a.why} · Feed age: {a.staleMin != null ? `${Math.round(Number(a.staleMin))}m` : "N/A"}
                         </div>
                       </div>
                     ))

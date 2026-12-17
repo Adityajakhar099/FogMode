@@ -5,8 +5,9 @@ import json
 import os
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from math import isfinite
 from pathlib import Path
 from typing import Any, Dict
 
@@ -15,9 +16,16 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from common.explainer import explain_trip
-from common.fogmode_risk import PROFILE_MULTIPLIERS, cautious_eta_delay
+from common.fogmode_risk import (
+    ConfidenceLevel,
+    DataStatus,
+    PROFILE_MULTIPLIERS,
+    TrainStatus,
+    UncertaintyLevel,
+    cautious_eta_delay,
+)
 from common.providers import SCENARIO_DIR
-from common.recommend import next_services
+from common.recommend import RecommendationResult, recommend_services
 from common.weather import get_corridor_fog, load_stations
 
 ddb = boto3.resource("dynamodb")
@@ -31,13 +39,20 @@ lam = boto3.client("lambda")
 EVALUATOR_ARN = os.environ["EVALUATOR_ARN"]
 SCHEDULER_ROLE_ARN = os.environ["SCHEDULER_ROLE_ARN"]
 ALERT_TOPIC_ARN = os.environ["ALERT_TOPIC_ARN"]
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def _dec(obj: Any) -> Any:
     if isinstance(obj, bool) or obj is None:
         return obj
     if isinstance(obj, float):
+        if not isfinite(obj):
+            raise ValueError(f"Cannot serialize non-finite float for DynamoDB: {obj!r}")
         return Decimal(str(obj))
+    if isinstance(obj, Decimal):
+        if obj.is_nan() or obj.is_infinite():
+            raise ValueError(f"Cannot serialize non-finite Decimal for DynamoDB: {obj!r}")
+        return obj
     if isinstance(obj, dict):
         return {k: _dec(v) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -83,11 +98,28 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
 
     arr_min = _parse_hhmm(str(leg1.get("schedArr", "14:00")))
     dep_min = _parse_hhmm(str(leg2.get("schedDep", "14:45")))
-    gap_min = dep_min - arr_min
-    if gap_min <= 0:
-        gap_min += 1440  # crosses midnight
+    raw_gap = dep_min - arr_min
+    crosses_midnight = raw_gap <= 0
+    gap_min = raw_gap + 1440 if crosses_midnight else raw_gap
     if gap_min <= 0 or gap_min > 720:
         return _resp(400, {"error": "Leg 2 departure must be after Leg 1 arrival (within 12 hours)."})
+
+    now_utc = datetime.now(timezone.utc)
+    now_ist = now_utc.astimezone(IST)
+    leg1_date_str = str(leg1.get("date") or now_ist.strftime("%Y-%m-%d"))
+    try:
+        leg1_date_obj = date.fromisoformat(leg1_date_str)
+    except ValueError:
+        return _resp(400, {"error": "leg1.date must be YYYY-MM-DD."})
+
+    if leg2.get("date"):
+        leg2_date_str = str(leg2["date"])
+        try:
+            date.fromisoformat(leg2_date_str)
+        except ValueError:
+            return _resp(400, {"error": "leg2.date must be YYYY-MM-DD."})
+    else:
+        leg2_date_str = (leg1_date_obj + timedelta(days=1)).isoformat() if crosses_midnight else leg1_date_str
 
     profile = str(body.get("profile", "normal")).lower()
     mult = PROFILE_MULTIPLIERS.get(profile, 1.0)
@@ -100,19 +132,20 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     email = str(body.get("email", "")).strip()
     use_live_weather = bool(body.get("useLiveWeather", False))
 
-    now_utc = datetime.now(timezone.utc)
     item = {
         "tripId": trip_id,
         "email": email,
         "leg1": {
             "train": str(leg1.get("train", "12424")),
-            "date": str(leg1.get("date", now_utc.strftime("%Y-%m-%d"))),
+            "date": leg1_date_str,
             "schedArr": str(leg1.get("schedArr", "14:00")),
         },
         "leg2": {
             "train": str(leg2.get("train", "12418")),
+            "date": leg2_date_str,
             "schedDep": str(leg2.get("schedDep", "14:45")),
         },
+        "crossesMidnight": crosses_midnight,
         "transferStn": transfer_stn,
         "destStn": dest_stn,
         "arrMinOfDay": arr_min,
@@ -126,14 +159,33 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
         "provider": provider,
         "scenario": scenario,
         "dropFeed": False,
+        "dropFeedLeg2": False,
         "status": "ACTIVE",
-        "state": "SAFE",
-        "alertedState": "SAFE",
-        "lastP": 0.0,
-        "staleMin": 0.0,
-        "mu": 0.0,
-        "sigma": 0.0,
-        "muConn": 0.0,
+        "state": "UNKNOWN",
+        "alertedState": "UNKNOWN",
+        "lastP": None,
+        "riskScore": None,
+        "riskScoreRange": None,
+        "isCalibratedProbability": False,
+        "riskScoreKind": "uncalibrated_heuristic_score",
+        "uncertaintyLevel": UncertaintyLevel.INSUFFICIENT_DATA.value,
+        "confidence": ConfidenceLevel.UNAVAILABLE.value,
+        "uncertaintyReasons": [],
+        "dataSufficient": False,
+        "conditionalOnLeg2Schedule": False,
+        "disrupted": False,
+        "disruptionReason": None,
+        "leg1Status": TrainStatus.UNKNOWN.value,
+        "leg2Status": TrainStatus.UNKNOWN.value,
+        "leg1DataStatus": DataStatus.MISSING.value,
+        "leg2DataStatus": DataStatus.MISSING.value,
+        "staleMin": None,
+        "staleMinLeg1": None,
+        "staleMinLeg2": None,
+        "mu": None,
+        "sigma": None,
+        "muConn": None,
+        "sigmaConn": None,
         "version": 0,
         "simNowMin": 0,
         "simStep": 10,
@@ -214,6 +266,53 @@ def _invoke_evaluator(trip_id: str) -> Dict[str, Any]:
     return json.loads(payload) if payload else {}
 
 
+def _lookup_recommendations(t: Dict[str, Any]) -> RecommendationResult:
+    stn = str(t["transferStn"]).upper()
+    dest = str(t["destStn"]).upper() if t.get("destStn") else None
+    if t.get("leg1DataStatus") == DataStatus.DISRUPTED.value:
+        return RecommendationResult(
+            station=stn,
+            destination=dest,
+            coverageStatus="WITHHELD",
+            emptyReason="feeder_train_disrupted",
+            explanation=(
+                f"Feeder train {t['leg1']['train']} is disrupted and may not reach {stn}; "
+                "onward backup options from the transfer station are withheld."
+            ),
+            warnings=["Onward recommendations are withheld because the feeder train is disrupted."],
+        )
+    mu = t.get("mu")
+    sd = t.get("sigma")
+    if mu is None or sd is None:
+        return RecommendationResult(
+            station=stn,
+            destination=dest,
+            coverageStatus="WITHHELD",
+            emptyReason="feeder_eta_unavailable",
+            explanation=(
+                f"Backup options from {stn} cannot be calculated because the feeder train arrival "
+                "estimate is currently unavailable."
+            ),
+            warnings=["Feeder arrival ETA is unavailable."],
+        )
+    cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(float(mu), float(sd))
+    uncertain = str(t.get("uncertaintyLevel", "")) in ("HIGH", "INSUFFICIENT_DATA")
+    return recommend_services(
+        TIMETABLE,
+        stn,
+        cautious_arr,
+        float(t["mctMin"]),
+        destination=dest,
+        exclude_train=str(t["leg2"]["train"]),
+        base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
+        feeder_eta_uncertain=uncertain,
+    )
+
+
+def _lookup_options(t: Dict[str, Any]) -> list:
+    return _lookup_recommendations(t).options
+
+
 def _get_trip(trip_id: str) -> Dict[str, Any]:
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t:
@@ -225,41 +324,35 @@ def _get_trip(trip_id: str) -> Dict[str, Any]:
         Limit=50,
     ).get("Items", [])
 
-    mu = float(t.get("mu", 0))
-    sd = float(t.get("sigma", 0))
-    cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(mu, sd)
-    options = next_services(
-        TIMETABLE,
-        str(t["transferStn"]),
-        cautious_arr,
-        float(t["mctMin"]),
-        exclude_train=str(t["leg2"]["train"]),
-    )
-
+    rec = _lookup_recommendations(t)
     alerts = [s for s in snaps if s.get("alert")]
-    return _resp(200, {"trip": t, "snapshots": snaps, "alerts": alerts, "options": options})
+    return _resp(
+        200,
+        {
+            "trip": t,
+            "snapshots": snaps,
+            "alerts": alerts,
+            "options": rec.options,
+            "recommendations": rec.to_dict(),
+        },
+    )
 
 
 def _explain_trip_route(trip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t:
         return _resp(404, {"error": "Trip not found"})
-    mu = float(t.get("mu", 0))
-    sd = float(t.get("sigma", 0))
-    cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(mu, sd)
-    options = next_services(
-        TIMETABLE,
-        str(t["transferStn"]),
-        cautious_arr,
-        float(t["mctMin"]),
-        exclude_train=str(t["leg2"]["train"]),
-    )
+    rec = _lookup_recommendations(t)
     question = str(body.get("question", ""))
-    return _resp(200, explain_trip(_clean(t), options, question=question))
+    return _resp(200, explain_trip(_clean(t), rec.options, question=question, recommendations=rec.to_dict()))
 
 
 def _patch_trip(trip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    allowed = {k: body[k] for k in ("fog", "dropFeed", "useLiveWeather", "scenario") if k in body}
+    allowed = {
+        k: body[k]
+        for k in ("fog", "dropFeed", "dropFeedLeg2", "useLiveWeather", "scenario")
+        if k in body
+    }
     if not allowed:
         return _resp(400, {"error": "No updatable fields provided"})
     TRIPS.update_item(
