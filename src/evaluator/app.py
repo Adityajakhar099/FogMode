@@ -17,15 +17,19 @@ from common.fogmode_risk import (
     Report,
     TrainStatus,
     Trip,
+    _rep_tie_key,
+    _validate_rho,
     assess_connection,
     cautious_eta_delay,
+    is_leg2_short_terminated_disrupting,
+    is_short_terminated_before_transfer,
     normalize_train_status,
     should_alert,
 )
 from common.messages import render_alert
 from common.providers import get_provider
 from common.recommend import recommend_services
-from common.weather import get_corridor_fog
+from common.weather import get_corridor_fog, get_route_weather
 
 ddb = boto3.resource("dynamodb")
 TRIPS = ddb.Table(os.environ["TRIPS_TABLE"])
@@ -60,14 +64,145 @@ def _fl(val: Any, default: float | None = None) -> float | None:
     return float(val)
 
 
+MAX_STORED_REPORTS = 10
+
+
+def _report_identity_key(raw: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Canonical identity key for exact-duplicate suppression at a single `t_min`.
+
+    Normalizes status strings (including `None`/lowercase aliases) and `terminated_at`
+    case, and preserves `terminated_before_transfer` and `run_left_min` so meaningful
+    conflicts (e.g. non-disrupting vs. disrupting `SHORT_TERMINATED`) are never dropped.
+    """
+    delay = float(raw["delay_min"]) if raw.get("delay_min") is not None else None
+    run_left = float(raw["run_left_min"]) if raw.get("run_left_min") is not None else None
+    status = normalize_train_status(raw.get("status"), has_delay=delay is not None)
+    term_at_raw = raw.get("terminated_at")
+    term_at = (str(term_at_raw).strip().upper() or None) if term_at_raw is not None else None
+    term_before = raw.get("terminated_before_transfer")
+    if term_before is not None:
+        term_before = bool(term_before)
+    return (status, delay, term_at, term_before, run_left)
+
+
+def _compress_timestamp_group(
+    grp: List[Dict[str, Any]],
+    leg: str,
+    transfer_stn: str | None,
+    dest_stn: str | None,
+) -> List[Dict[str, Any]]:
+    """Bound a single timestamp's conflicting entries without losing conservative signals.
+
+    Retains (at most one per slot, deduplicated, typically 2-3 and at most 7 entries):
+      - highest-priority `CANCELLED`
+      - highest-priority disrupting `SHORT_TERMINATED`
+      - highest-priority `UNKNOWN`
+      - highest-priority non-disrupting `SHORT_TERMINATED`
+      - maximum and minimum numeric-delay `RUNNING`/non-disrupting `SHORT_TERMINATED`
+        (preserving both the conservative extreme for each leg and exact delay spread)
+      - one `RUNNING`/non-disrupting `SHORT_TERMINATED` with `delay_min is None`
+    """
+    if len(grp) <= 2:
+        return grp
+
+    parsed = [(_to_reports([r])[0], r) for r in grp]
+
+    def _is_disrupting(rep_obj: Report) -> bool:
+        if leg == "leg2":
+            return is_leg2_short_terminated_disrupting(rep_obj, dest_stn=dest_stn)
+        return is_short_terminated_before_transfer(rep_obj, transfer_stn=transfer_stn)
+
+    keep_ids: set[int] = set()
+
+    def _pick_best(cands: List[Tuple[Report, Dict[str, Any]]], *, key_fn=None) -> None:
+        if not cands:
+            return
+        fn = key_fn or (lambda pair: _rep_tie_key(pair[0], leg))
+        _, raw_chosen = max(cands, key=fn)
+        keep_ids.add(id(raw_chosen))
+
+    cancelled = [p for p in parsed if p[0].status == TrainStatus.CANCELLED.value]
+    short_dis = [p for p in parsed if p[0].status == TrainStatus.SHORT_TERMINATED.value and _is_disrupting(p[0])]
+    unknown = [p for p in parsed if p[0].status == TrainStatus.UNKNOWN.value]
+    short_non = [p for p in parsed if p[0].status == TrainStatus.SHORT_TERMINATED.value and not _is_disrupting(p[0])]
+    active_num = [
+        p for p in parsed
+        if p[0].delay_min is not None and p not in cancelled and p not in short_dis and p not in unknown
+    ]
+    active_null = [
+        p for p in parsed
+        if p[0].delay_min is None and p not in cancelled and p not in short_dis and p not in unknown
+    ]
+
+    _pick_best(cancelled)
+    _pick_best(short_dis)
+    _pick_best(unknown)
+    _pick_best(short_non)
+    _pick_best(active_num, key_fn=lambda pair: _rep_tie_key(pair[0], "leg1"))
+    _pick_best(active_num, key_fn=lambda pair: _rep_tie_key(pair[0], "leg2"))
+    _pick_best(active_null)
+
+    return [r for r in grp if id(r) in keep_ids]
+
+
+def _retain_reports(
+    items: List[Dict[str, Any]],
+    leg: str,
+    transfer_stn: str | None,
+    dest_stn: str | None,
+    max_items: int = MAX_STORED_REPORTS,
+) -> List[Dict[str, Any]]:
+    """Enforce `max_items` cap while protecting conservative entries from FIFO eviction.
+
+    Policy:
+      1. If `len(items) <= max_items`, retain all entries unchanged.
+      2. Compress each multi-entry timestamp group to its conservative + spread
+         representatives via `_compress_timestamp_group` (at most 7 entries per group).
+      3. If still above `max_items`, drop the oldest timestamp groups first while
+         always keeping the entire compressed group for the latest timestamp.
+    """
+    if len(items) <= max_items:
+        return items
+
+    groups: List[Tuple[float, List[Dict[str, Any]]]] = []
+    for r in items:
+        t_val = float(r["t_min"])
+        if groups and groups[-1][0] == t_val:
+            groups[-1][1].append(r)
+        else:
+            groups.append((t_val, [r]))
+
+    compressed = [
+        (t_val, _compress_timestamp_group(grp, leg, transfer_stn, dest_stn))
+        for t_val, grp in groups
+    ]
+    total = sum(len(grp) for _, grp in compressed)
+    while len(compressed) > 1 and total > max_items:
+        _, dropped = compressed.pop(0)
+        total -= len(dropped)
+
+    return [r for _, grp in compressed for r in grp]
+
+
 def _append_report(
-    existing: List[Dict[str, Any]], rep: Dict[str, Any] | None
+    existing: List[Dict[str, Any]],
+    rep: Dict[str, Any] | None,
+    *,
+    leg: str = "leg1",
+    transfer_stn: str | None = None,
+    dest_stn: str | None = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """Insert a report keeping chronological order; return `(items, out_of_order)`.
 
-    `out_of_order` is True when `rep` arrives with a timestamp strictly earlier than
-    the latest stored report (either inserted before an existing entry or updating a
-    non-latest entry).
+    - Exact duplicates (normalized status, numeric delay, `terminated_at`,
+      `terminated_before_transfer`, `run_left_min`) at the same `t_min` are ignored.
+    - Conflicting reports sharing the same `t_min` are *retained* so downstream
+      contradiction detection persists across consecutive evaluator invocations.
+    - Retention is bounded to `MAX_STORED_REPORTS` via `_retain_reports` without
+      evicting `CANCELLED`, disrupting `SHORT_TERMINATED`, or conservative delay extremes.
+    - `out_of_order` is True only when `rep` has `t_min` strictly earlier than the
+      latest stored report AND `rep` is actually retained (an immediately evicted
+      report older than the retained window does not alter history or flag out-of-order).
     """
     items = list(existing or [])
     if rep is None:
@@ -75,18 +210,25 @@ def _append_report(
     rep_t = float(rep["t_min"])
     if not isfinite(rep_t):
         return items, False
+    max_t = max((float(x["t_min"]) for x in items), default=None)
+    rep_key = _report_identity_key(rep)
+
+    insert_idx = len(items)
     for idx, cur in enumerate(items):
         cur_t = float(cur["t_min"])
         if cur_t == rep_t:
-            if rep.get("status") != cur.get("status") or rep.get("delay_min") != cur.get("delay_min"):
-                items[idx] = rep
-                return items[-10:], idx < len(items) - 1
-            return items[-10:], False
-        if cur_t > rep_t:
-            items.insert(idx, rep)
-            return items[-10:], True
-    items.append(rep)
-    return items[-10:], False
+            if _report_identity_key(cur) == rep_key:
+                return _retain_reports(items, leg, transfer_stn, dest_stn), False
+            insert_idx = idx + 1
+        elif cur_t > rep_t:
+            insert_idx = idx
+            break
+
+    items.insert(insert_idx, rep)
+    retained = _retain_reports(items, leg, transfer_stn, dest_stn)
+    retained_new = any(x is rep for x in retained)
+    out_of_order = bool(max_t is not None and rep_t < max_t and retained_new)
+    return retained, out_of_order
 
 
 def _resolve_leg2_date(t: Dict[str, Any]) -> str:
@@ -199,8 +341,22 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     rep1 = prov.fetch(t["leg1"]["train"], leg1_date, t["transferStn"], now_min, t, leg="leg1")
     rep2 = prov.fetch(t["leg2"]["train"], leg2_date, t["transferStn"], now_min, t, leg="leg2")
 
-    raw1, ooo1 = _append_report(t.get("leg1Reports", []), rep1)
-    raw2, ooo2 = _append_report(t.get("leg2Reports", []), rep2)
+    transfer_stn_str = str(t["transferStn"])
+    dest_stn_str = str(t["destStn"]) if t.get("destStn") else None
+    raw1, ooo1 = _append_report(
+        t.get("leg1Reports", []),
+        rep1,
+        leg="leg1",
+        transfer_stn=transfer_stn_str,
+        dest_stn=dest_stn_str,
+    )
+    raw2, ooo2 = _append_report(
+        t.get("leg2Reports", []),
+        rep2,
+        leg="leg2",
+        transfer_stn=transfer_stn_str,
+        dest_stn=dest_stn_str,
+    )
     reports1 = _to_reports(raw1)
     reports2 = _to_reports(raw2)
 
@@ -241,19 +397,66 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     if not reports1 and not reports2:
         return _persist_no_data()
 
-    # Route-aware weather (optional live Open-Meteo, or manual/simulator preset)
-    weather = get_corridor_fog(
-        t["transferStn"],
-        fallback_fog=str(t.get("fog", "dense")),
-        enable_live=bool(t.get("useLiveWeather", False)),
+    # Route-aware weather (optional live Open-Meteo, or manual/simulator preset).
+    # Leg 2 is evaluated independently against its own route (never copies leg 1's inbound corridor).
+    use_live_weather = bool(t.get("useLiveWeather", False))
+    fallback_fog = str(t.get("fog", "dense"))
+    leg1_cfg = t.get("leg1") or {}
+    leg2_cfg = t.get("leg2") or {}
+    if leg1_cfg.get("origin") or leg1_cfg.get("routeStations"):
+        weather = get_route_weather(
+            transfer_stn_str,
+            fallback_fog=fallback_fog,
+            enable_live=use_live_weather,
+            leg="leg1",
+            origin_stn=leg1_cfg.get("origin"),
+            route_stations=leg1_cfg.get("routeStations"),
+        )
+    else:
+        weather = get_corridor_fog(
+            transfer_stn_str,
+            fallback_fog=fallback_fog,
+            enable_live=use_live_weather,
+        )
+    leg2_has_route_info = bool(
+        leg2_cfg.get("origin") or leg2_cfg.get("routeStations") or leg2_cfg.get("originatesAtTransfer")
     )
-    fog_level = weather["fogCategory"] if t.get("useLiveWeather") else str(t.get("fog", "dense"))
+    weather_leg2 = get_route_weather(
+        transfer_stn_str,
+        fallback_fog=fallback_fog,
+        enable_live=use_live_weather,
+        leg="leg2",
+        origin_stn=leg2_cfg.get("origin"),
+        route_stations=leg2_cfg.get("routeStations"),
+        originates_at_transfer=bool(leg2_cfg.get("originatesAtTransfer", False)),
+        prefetched_weather=weather,
+    )
+    if use_live_weather:
+        fog_level = weather["fogCategory"]
+        vis_leg1 = weather.get("minVisibilityM") if weather.get("source") == "open-meteo" else None
+        fog_level_leg2 = weather_leg2["fogCategory"]
+        vis_leg2 = weather_leg2.get("minVisibilityM") if weather_leg2.get("source") == "open-meteo" else None
+    else:
+        fog_level = fallback_fog
+        vis_leg1 = None
+        fog_level_leg2 = fallback_fog
+        vis_leg2 = None
+
+    rho_input: float | None = None
+    invalid_rho = False
+    raw_rho = t.get("delayCorrelation")
+    if raw_rho is not None:
+        try:
+            rho_input = _validate_rho(raw_rho)
+        except ValueError:
+            rho_input = None
+            invalid_rho = True
 
     trip_model = Trip(
         gap_min=float(t["gapMin"]),
         mct_min=float(t["mctMin"]),
-        transfer_stn=str(t["transferStn"]),
-        dest_stn=str(t["destStn"]) if t.get("destStn") else None,
+        transfer_stn=transfer_stn_str,
+        dest_stn=dest_stn_str,
     )
     prev_seen_leg1 = _fl(t.get("lastSeenMin"))
     prev_seen_leg2 = _fl(t.get("lastSeenMinLeg2"))
@@ -266,10 +469,14 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         prev_state=str(t.get("state", "UNKNOWN")),
         prev_seen_leg1=prev_seen_leg1,
         prev_seen_leg2=prev_seen_leg2,
-        transfer_stn=str(t["transferStn"]),
+        transfer_stn=transfer_stn_str,
         dest_stn=trip_model.dest_stn,
         leg1_out_of_order=ooo1,
         leg2_out_of_order=ooo2,
+        fog_leg2=fog_level_leg2,
+        visibility_m=vis_leg1,
+        visibility_m_leg2=vis_leg2,
+        rho=rho_input,
     )
 
     if not reports1 and not assessment.disrupted:
@@ -302,7 +509,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         conditional_on_leg2_schedule=assessment.conditional_on_leg2_schedule,
     )
 
-    primary_report = reports1[-1] if reports1 else reports2[-1]
+    primary_est = assessment.leg1 if assessment.leg1.source is not None else assessment.leg2
+    fallback_rep = reports1[-1] if reports1 else reports2[-1]
+    data_source = primary_est.source or fallback_rep.source
+    data_kind = primary_est.kind or fallback_rep.kind
     score_rounded = _round_opt(p, 4)
     score_range = (
         [round(assessment.risk_score_range[0], 4), round(assessment.risk_score_range[1], 4)]
@@ -312,16 +522,51 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     model_components = {
         "sigmaModel": _round_opt(assessment.leg1.sigma_model, 4),
         "sigmaStale": _round_opt(assessment.leg1.sigma_stale, 4),
+        "sigmaConflict": _round_opt(assessment.leg1.sigma_conflict, 4),
         "sigmaModelConn": _round_opt(assessment.leg2.sigma_model, 4),
         "sigmaStaleConn": _round_opt(assessment.leg2.sigma_stale, 4),
+        "sigmaConflictConn": _round_opt(assessment.leg2.sigma_conflict, 4),
         "connSigmaModelUsed": _round_opt(assessment.conn_sigma_model_used, 4),
         "baseSd": _round_opt(assessment.base_sd, 4),
         "staleSd": _round_opt(assessment.stale_sd, 4),
         "shortfallMin": _round_opt(assessment.shortfall_min, 4),
         "mctSd": round(assessment.mct_sd, 4),
+        "rhoUsed": _round_opt(assessment.rho_used, 4),
+        "rhoSource": assessment.rho_source,
         "driftRate": _round_opt(assessment.leg1.drift_rate, 6),
         "driftRateConn": _round_opt(assessment.leg2.drift_rate, 6),
+        "trendPointsUsed": assessment.leg1.trend_points_used,
+        "trendPointsUsedConn": assessment.leg2.trend_points_used,
+        "fogParamSource": assessment.leg1.fog_param_source,
+        "fogParamSourceConn": assessment.leg2.fog_param_source,
     }
+    uncertainty_reasons = list(assessment.uncertainty_reasons)
+    if invalid_rho:
+        uncertainty_reasons.append("invalid_correlation_fallback")
+    uncertainty_level = assessment.uncertainty_level
+    confidence = assessment.confidence
+    weather_is_partial = False
+    weather_warning: str | None = None
+    if use_live_weather and weather.get("isPartial"):
+        weather_is_partial = True
+        weather_warning = weather.get("coverageWarning")
+        if weather.get("source") == "manual-preset":
+            uncertainty_reasons.append("weather_forecast_unavailable")
+        else:
+            uncertainty_reasons.append("weather_coverage_partial")
+        # Reflect weather uncertainty without altering the numerical risk score or fog classification.
+        if not assessment.disrupted and uncertainty_level == "LOW":
+            uncertainty_level = "MODERATE"
+            confidence = "MEDIUM"
+    if use_live_weather and leg2_has_route_info and weather_leg2.get("isPartial"):
+        if weather_leg2.get("source") == "manual-preset":
+            uncertainty_reasons.append("leg2_weather_forecast_unavailable")
+        else:
+            uncertainty_reasons.append("leg2_weather_coverage_partial")
+        if not assessment.disrupted and uncertainty_level == "LOW":
+            uncertainty_level = "MODERATE"
+            confidence = "MEDIUM"
+
     new_ver = int(t.get("version", 0)) + 1
     finished_sim = t.get("provider", "sim") == "sim" and now_min >= 240.0
     upd: Dict[str, Any] = {
@@ -331,9 +576,9 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "riskScoreRange": score_range,
         "isCalibratedProbability": assessment.is_calibrated_probability,
         "riskScoreKind": assessment.risk_score_kind,
-        "uncertaintyLevel": assessment.uncertainty_level,
-        "confidence": assessment.confidence,
-        "uncertaintyReasons": list(assessment.uncertainty_reasons),
+        "uncertaintyLevel": uncertainty_level,
+        "confidence": confidence,
+        "uncertaintyReasons": uncertainty_reasons,
         "dataSufficient": assessment.data_sufficient,
         "conditionalOnLeg2Schedule": assessment.conditional_on_leg2_schedule,
         "disrupted": assessment.disrupted,
@@ -361,11 +606,19 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "sigmaConn": _round_opt(sd2, 2),
         **model_components,
         "effectiveFog": fog_level,
+        "effectiveFogLeg2": fog_level_leg2,
+        "visibilityMLeg1": _round_opt(vis_leg1, 1),
+        "visibilityMLeg2": _round_opt(vis_leg2, 1),
         "weather": weather,
+        "weatherLeg2": weather_leg2,
+        "weatherIsPartial": weather_is_partial,
+        "weatherCoverageWarning": weather_warning,
+        "weatherLeg2RouteSpecific": bool(weather_leg2.get("routeSpecific", False)),
+        "weatherLeg2CoverageWarning": weather_leg2.get("coverageWarning"),
         "leg1Reports": raw1,
         "leg2Reports": raw2,
-        "dataSource": primary_report.source,
-        "dataKind": primary_report.kind,
+        "dataSource": data_source,
+        "dataKind": data_kind,
         "updatedAt": int(now_epoch),
         "version": new_ver,
         **({"status": "ENDED"} if finished_sim else {}),
@@ -373,10 +626,21 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     }
 
     alert_event_id = f"{trip_id}#{state}#{new_ver}"
+    alert_render_state = state
     if alert:
+        prev_alerted = str(t.get("alertedState", "UNKNOWN"))
+        # If R7 fired an UNKNOWN advisory while state is WATCH/AT_RISK outside the horizon,
+        # record alertedState as UNKNOWN (not WATCH/AT_RISK) so a later escalation inside the
+        # horizon still triggers R1, while repeated UNKNOWN advisories remain throttled.
+        if (
+            why == "train operational status unknown - verify live"
+            and state in ("WATCH", "AT_RISK")
+            and prev_alerted in ("SAFE", "UNKNOWN")
+        ):
+            alert_render_state = "UNKNOWN"
         upd.update(
             {
-                "alertedState": state,
+                "alertedState": alert_render_state,
                 "lastAlertP": score_rounded,
                 "lastAlertMin": now_min,
                 "lastAlertWhy": why,
@@ -402,11 +666,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         raise
 
     # Persist evaluation snapshot for chart & history (3-day TTL)
-    leg1_delay_rounded = (
-        round(reports1[-1].delay_min, 1)
-        if reports1 and reports1[-1].delay_min is not None
-        else None
-    )
+    leg1_delay_rounded = _round_opt(assessment.leg1.last_delay_min, 1)
     SNAPS.put_item(
         Item=_dec(
             {
@@ -423,9 +683,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 "riskScore": score_rounded,
                 "riskScoreRange": score_range,
                 "isCalibratedProbability": assessment.is_calibrated_probability,
-                "uncertaintyLevel": assessment.uncertainty_level,
-                "confidence": assessment.confidence,
-                "uncertaintyReasons": list(assessment.uncertainty_reasons),
+                "uncertaintyLevel": uncertainty_level,
+                "confidence": confidence,
+                "uncertaintyReasons": uncertainty_reasons,
+                "weatherIsPartial": weather_is_partial,
                 "leg1Status": assessment.leg1.operational_status,
                 "leg2Status": assessment.leg2.operational_status,
                 "leg1DataStatus": assessment.leg1.data_status,
@@ -437,8 +698,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 "staleMinLeg2": round(assessment.stale_min_leg2, 1) if assessment.stale_min_leg2 is not None else None,
                 "alert": alert,
                 "why": why,
-                "source": primary_report.source,
-                "kind": primary_report.kind,
+                "source": data_source,
+                "kind": data_kind,
                 "ttl": int(now_epoch) + 3 * 86400,
             }
         )
@@ -474,7 +735,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 )
         subject, body = render_alert(
             t,
-            state,
+            alert_render_state,
             p,
             why,
             mu1,
@@ -484,9 +745,11 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             visibility_m=weather.get("minVisibilityM"),
             disruption_reason=assessment.disruption_reason,
             conditional_on_leg2_schedule=assessment.conditional_on_leg2_schedule,
-            uncertainty_level=assessment.uncertainty_level,
+            uncertainty_level=uncertainty_level,
             status_unknown=status_unknown,
             recommendation_note=recommendation_note,
+            weather_warning=weather_warning,
+            weather_is_partial=weather_is_partial,
         )
         try:
             sns.publish(
@@ -511,8 +774,9 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 "p": round(p, 3) if p is not None else None,
                 "riskScore": round(p, 3) if p is not None else None,
                 "state": state,
-                "uncertaintyLevel": assessment.uncertainty_level,
-                "confidence": assessment.confidence,
+                "uncertaintyLevel": uncertainty_level,
+                "confidence": confidence,
+                "weatherIsPartial": weather_is_partial,
                 "staleMin": round(stale_combined, 1) if stale_combined is not None else None,
                 "staleMinLeg1": round(assessment.stale_min_leg1, 1) if assessment.stale_min_leg1 is not None else None,
                 "staleMinLeg2": round(assessment.stale_min_leg2, 1) if assessment.stale_min_leg2 is not None else None,
@@ -530,8 +794,9 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "riskScore": score_rounded,
         "isCalibratedProbability": assessment.is_calibrated_probability,
         "state": state,
-        "uncertaintyLevel": assessment.uncertainty_level,
-        "confidence": assessment.confidence,
+        "uncertaintyLevel": uncertainty_level,
+        "confidence": confidence,
+        "weatherIsPartial": weather_is_partial,
         "disruptionReason": assessment.disruption_reason,
         "staleMin": round(stale_combined, 1) if stale_combined is not None else None,
         "alert": alert,

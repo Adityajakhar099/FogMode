@@ -452,24 +452,37 @@ export default function App() {
                 <>
                   <p className="muted" style={{ marginTop: 0 }}>
                     Live forecast from <strong>Open-Meteo</strong> ({weather.kind}) · Worst ahead:{" "}
-                    <strong>{Math.round(weather.minVisibilityM)} m</strong> ({weather.fogCategory})
+                    <strong>{Math.round(weather.minVisibilityM)} m</strong> (
+                    {weather.isPartial ? `${weather.fogCategory} — partial coverage` : weather.fogCategory})
                   </p>
+                  {weather.isPartial && weather.coverageWarning && (
+                    <div className="badge warn" style={{ marginBottom: 8 }}>
+                      <AlertTriangle size={12} /> {weather.coverageWarning}
+                    </div>
+                  )}
                   <div className="weather-grid">
                     {weather.segments.map((seg) => (
                       <div key={seg.station} className="weather-seg">
                         <div style={{ fontWeight: 700, color: "#0B1F3A" }}>
                           {seg.station} · {seg.name}
+                          {seg.isPartial ? " (partial)" : ""}
                         </div>
                         <div className="muted">
                           Min vis: <strong>{Math.round(seg.minVisibilityM)} m</strong> ({seg.fogCategory})
                         </div>
                         <div className="muted">
-                          {seg.tempC}°C · Humidity {seg.humidityPct}%
+                          {seg.tempC != null ? `${seg.tempC}°C` : "Temp N/A"} · Humidity{" "}
+                          {seg.humidityPct != null ? `${seg.humidityPct}%` : "N/A"}
                         </div>
                       </div>
                     ))}
                   </div>
                 </>
+              ) : weather?.source === "manual-preset" ? (
+                <div className="badge warn">
+                  <AlertTriangle size={12} />{" "}
+                  {weather.coverageWarning || "Live weather forecast unavailable — using fallback preset."}
+                </div>
               ) : (
                 <p className="muted">Fetching live Open-Meteo corridor visibility...</p>
               )}
@@ -527,6 +540,11 @@ export default function App() {
                   )}
                   {trip.confidence && (
                     <span className="badge neutral">Confidence: {trip.confidence}</span>
+                  )}
+                  {trip.weatherIsPartial && (
+                    <span className="badge warn">
+                      <AlertTriangle size={12} /> Incomplete weather coverage
+                    </span>
                   )}
                   {trip.staleMin != null && Number(trip.staleMin) >= 45 && (
                     <span className="badge danger">
@@ -815,22 +833,36 @@ export default function App() {
                 </section>
 
                 {/* Live Weather Strip */}
-                {weather?.segments?.length > 0 && (
+                {(weather?.segments?.length > 0 || (trip.useLiveWeather && trip.weatherIsPartial)) && (
                   <section className="card">
                     <h2>
                       <CloudFog size={18} color="#FF9900" /> Live Corridor Weather (Open-Meteo)
                     </h2>
-                    <div className="weather-grid">
-                      {weather.segments.map((seg) => (
-                        <div key={seg.station} className="weather-seg">
-                          <div style={{ fontWeight: 700 }}>{seg.station}</div>
-                          <div className="muted">Vis: {Math.round(seg.minVisibilityM)} m</div>
-                          <div className="muted">
-                            {seg.tempC}°C · {seg.humidityPct}% RH
+                    {((weather?.isPartial && weather?.coverageWarning) || (trip.useLiveWeather && trip.weatherCoverageWarning)) && (
+                      <div className="badge warn" style={{ marginBottom: 8 }}>
+                        <AlertTriangle size={12} />{" "}
+                        {(trip.useLiveWeather && trip.weatherCoverageWarning) || weather?.coverageWarning}
+                      </div>
+                    )}
+                    {weather?.segments?.length > 0 ? (
+                      <div className="weather-grid">
+                        {weather.segments.map((seg) => (
+                          <div key={seg.station} className="weather-seg">
+                            <div style={{ fontWeight: 700 }}>
+                              {seg.station}
+                              {seg.isPartial ? " (partial)" : ""}
+                            </div>
+                            <div className="muted">Vis: {Math.round(seg.minVisibilityM)} m</div>
+                            <div className="muted">
+                              {seg.tempC != null ? `${seg.tempC}°C` : "Temp N/A"} ·{" "}
+                              {seg.humidityPct != null ? `${seg.humidityPct}% RH` : "RH N/A"}
+                            </div>
                           </div>
-                        </div>
-                      ))}
-                    </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="muted">No live weather observations available — do not assume clear conditions.</p>
+                    )}
                   </section>
                 )}
               </div>

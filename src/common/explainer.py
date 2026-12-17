@@ -148,7 +148,10 @@ def _deterministic_explain(
     elif conditional_leg2:
         bullets.append(f"Connecting train {trip['leg2']['train']} status: missing (assumed scheduled for conditional score)")
     age_label = f"{stale} min" if stale is not None else "unavailable"
-    bullets.append(f"Fog level: {fog} | Data age: {age_label} | Provenance: {source} ({kind})")
+    weather_note = " (partial/incomplete live coverage)" if trip.get("weatherIsPartial") else ""
+    bullets.append(f"Fog level: {fog}{weather_note} | Data age: {age_label} | Provenance: {source} ({kind})")
+    if trip.get("weatherCoverageWarning"):
+        bullets.append(f"Weather coverage: {trip['weatherCoverageWarning']}")
     if uncertainty:
         bullets.append(f"Uncertainty level: {uncertainty}")
     if trip.get("lastAlertWhy"):

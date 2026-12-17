@@ -9,7 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import pytest
 
 from common.fogmode_risk import (
+    CONSISTENT_CLEAR_COUNT,
     FOG_PRESETS,
+    STATUS_CONFLICT_MIN_SIGMA_MIN,
     ConfidenceLevel,
     DataStatus,
     Report,
@@ -22,6 +24,7 @@ from common.fogmode_risk import (
     estimate_arrival_delay,
     estimate_train_delay,
     estimate_train_state,
+    interpolate_fog_params,
     next_state,
     normalize_train_status,
     p_miss,
@@ -844,4 +847,592 @@ def test_http_provider_preserves_valid_zero_for_all_numeric_fields():
     assert rep["t_min"] == 0.0
     assert rep["delay_min"] == 0.0
     assert rep["run_left_min"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Phase 3A regression tests (range continuity & alert ordering)
+# ---------------------------------------------------------------------------
+
+
+def test_missing_leg2_risk_score_range_continuous_and_monotone_across_zero_shortfall():
+    trip = Trip(gap_min=45, mct_min=20)
+    delays = [24.0, 24.9, 24.99, 25.0, 25.01, 25.1, 26.0]
+    results = [assess_connection(trip, 60, [Report(60, d, 120)], [], fog="clear") for d in delays]
+
+    for res in results:
+        lo, hi = res.risk_score_range
+        assert lo <= res.risk_score <= hi
+        assert hi > lo  # never zero-width when leg 2 is missing
+
+    # Both bounds and point score must be non-decreasing with delay
+    for prev, curr in zip(results, results[1:]):
+        assert curr.risk_score >= prev.risk_score
+        assert curr.risk_score_range[0] >= prev.risk_score_range[0]
+        assert curr.risk_score_range[1] >= prev.risk_score_range[1]
+
+    # No jump discontinuity across shortfall = 0 (24.99 -> 25.01)
+    r_below = results[2]
+    r_at = results[3]
+    r_above = results[4]
+    assert abs(r_above.risk_score_range[0] - r_below.risk_score_range[0]) < 0.01
+    assert abs(r_above.risk_score_range[1] - r_below.risk_score_range[1]) < 0.01
+    assert r_at.risk_score == pytest.approx(0.5)
+
+
+def test_unknown_advisory_not_suppressed_by_horizon_gate_and_resolves_once():
+    # R5 still suppresses speculative AT_RISK when status is known
+    ok_spec, why_spec = should_alert("UNKNOWN", "AT_RISK", 0.60, None, 30, None, 0, eta_left_min=250, status_unknown=False)
+    assert not ok_spec and "early" in why_spec
+
+    # R7 fires when status_unknown=True even outside 180-min horizon
+    ok_unk, why_unk = should_alert("UNKNOWN", "AT_RISK", 0.60, None, 30, None, 0, eta_left_min=250, status_unknown=True)
+    assert ok_unk and "unknown" in why_unk.lower()
+
+    ok_unk_w, why_unk_w = should_alert("UNKNOWN", "WATCH", 0.25, None, 30, None, 0, eta_left_min=250, status_unknown=True)
+    assert ok_unk_w and "unknown" in why_unk_w.lower()
+
+    # R1 still fires CRITICAL outside horizon
+    ok_crit, why_crit = should_alert("UNKNOWN", "CRITICAL", 0.85, None, 30, None, 0, eta_left_min=250, status_unknown=True)
+    assert ok_crit and "CRITICAL" in why_crit
+
+    # UNKNOWN -> SAFE without prior alert -> no notification
+    ok_no_prior, _ = should_alert("UNKNOWN", "SAFE", 0.01, None, 60, None, 0, fresh=True)
+    assert not ok_no_prior
+
+    # UNKNOWN -> SAFE after prior R7 alert (last_alert_t=30) -> one-time resolution alert
+    ok_res, why_res = should_alert("UNKNOWN", "SAFE", 0.01, None, 60, 30, 0, fresh=True)
+    assert ok_res and "status verified" in why_res and "all clear" in why_res
+
+    # Subsequent tick after alerted_state updated to SAFE -> no duplicate
+    ok_dup, _ = should_alert("SAFE", "SAFE", 0.01, 0.01, 70, 60, 0, fresh=True)
+    assert not ok_dup
+
+
+def test_safe_to_unknown_fires_immediately_after_recent_all_clear_and_preserves_repeat_throttle():
+    # All-clear sent at t=60 (alerted_state="SAFE"); at t=70 status turns UNKNOWN -> MUST fire immediately
+    ok_imm, why_imm = should_alert("SAFE", "UNKNOWN", None, 0.01, 70, 60, 0, status_unknown=True)
+    assert ok_imm and "unknown" in why_imm.lower()
+
+    # Once alerted_state becomes UNKNOWN (last_alert_t=70), repeated UNKNOWN at t=80 is throttled
+    ok_rep, _ = should_alert("UNKNOWN", "UNKNOWN", None, None, 80, 70, 0, status_unknown=True)
+    assert not ok_rep
+
+    # After 60 min (t=130), repeated UNKNOWN can fire again
+    ok_again, _ = should_alert("UNKNOWN", "UNKNOWN", None, None, 130, 70, 0, status_unknown=True)
+    assert ok_again
+
+    # Subsequent escalation from UNKNOWN to WATCH/AT_RISK inside horizon fires immediately
+    ok_esc, why_esc = should_alert("UNKNOWN", "AT_RISK", 0.65, None, 85, 70, 0, eta_left_min=100, status_unknown=False)
+    assert ok_esc and "escalated to AT_RISK" in why_esc
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B.1 regression tests: contradictory & oscillating delay reports
+# ---------------------------------------------------------------------------
+
+
+def test_normal_increasing_delay_not_flagged_and_applies_slope():
+    # +0.4 min/min — steady delay buildup well below implausible-jump threshold (1.5)
+    reports = [
+        Report(0, 5, 200),
+        Report(30, 17, 170),
+        Report(60, 29, 140),
+    ]
+    est = estimate_train_state(60, reports, fog="moderate")
+    assert est.contradictory_reports_detected is False
+    assert est.oscillating_reports_detected is False
+    assert est.duplicate_conflict_detected is False
+    assert est.implausible_jump_detected is False
+    assert est.sigma_conflict == 0.0
+    assert est.drift_rate > FOG_PRESETS["moderate"]["g"]
+
+
+def test_normal_decreasing_delay_recovery_not_flagged():
+    # -0.33 min/min over 30-min intervals — realistic bounded recovery
+    reports = [
+        Report(0, 30, 200),
+        Report(30, 20, 170),
+        Report(60, 10, 140),
+    ]
+    est = estimate_train_state(60, reports, fog="clear")
+    assert est.contradictory_reports_detected is False
+    assert est.oscillating_reports_detected is False
+    assert est.sigma_conflict == 0.0
+    assert est.drift_rate < 0.0
+
+
+def test_small_measurement_fluctuations_not_flagged_as_oscillation():
+    # Alternating steps of 3-4 min (< OSCILLATION_MIN_STEP_MIN = 10)
+    reports = [
+        Report(0, 2, 200),
+        Report(15, 5, 185),
+        Report(30, 2, 170),
+        Report(45, 6, 155),
+        Report(60, 3, 140),
+        Report(75, 5, 125),
+    ]
+    est = estimate_train_state(75, reports, fog="clear")
+    assert est.oscillating_reports_detected is False
+    assert est.contradictory_reports_detected is False
+    assert est.sigma_conflict == 0.0
+
+
+@pytest.mark.parametrize("pattern", [[10, 25, 10, 25], [25, 10, 25, 10]])
+def test_oscillating_reports_flagged_suppress_slope_and_widen_uncertainty(pattern):
+    # 15-min steps every 30 min -> rate 0.5 min/min (not implausible jump), 2 reversals -> oscillating
+    reports = [Report(i * 30, d, 200 - i * 30) for i, d in enumerate(pattern)]
+    est = estimate_train_state(90, reports, fog="moderate")
+    assert est.oscillating_reports_detected is True
+    assert est.implausible_jump_detected is False
+    assert est.drift_rate == pytest.approx(FOG_PRESETS["moderate"]["g"])
+    assert est.sigma_conflict == pytest.approx(0.5 * 15.0)
+
+    clean = estimate_train_state(90, [Report(90, pattern[-1], 110)], fog="moderate")
+    assert est.sigma_model > clean.sigma_model
+
+
+def test_oscillation_blocks_recovery_and_does_not_pull_high_risk_down():
+    trip = Trip(gap_min=45, mct_min=20)
+    # Slow oscillation ending at delay=40 (shortfall = 40 - 0 + 20 - 45 = +15 > 0)
+    osc_r1 = [Report(0, 10, 180), Report(30, 40, 150), Report(60, 10, 120), Report(90, 40, 90)]
+    clean_r1 = [Report(90, 40, 90)]
+    r2 = [Report(90, 0, 90)]
+
+    res_osc = assess_connection(trip, 90, osc_r1, r2, fog="clear", prev_state="CRITICAL", prev_seen_leg1=60)
+    res_clean = assess_connection(trip, 90, clean_r1, r2, fog="clear", prev_state="CRITICAL", prev_seen_leg1=60)
+
+    assert "leg1_oscillating_reports" in res_osc.uncertainty_reasons
+    assert res_osc.uncertainty_level == UncertaintyLevel.HIGH.value
+    assert res_osc.confidence == ConfidenceLevel.LOW.value
+    assert res_osc.fresh_for_recovery is False
+    # Point risk score at shortfall > 0 must NOT be pulled down toward 0.5 by wider sigma_conflict
+    assert res_osc.risk_score == pytest.approx(res_clean.risk_score)
+    # Range must still be wider than clean because of sigma_conflict in stale_sd
+    assert (res_osc.risk_score_range[1] - res_osc.risk_score_range[0]) > (
+        res_clean.risk_score_range[1] - res_clean.risk_score_range[0]
+    )
+
+
+def test_implausible_jump_up_and_down_flagged():
+    # Upward: +20 min in 10 min (2.0 >= 1.5, |dd| >= 15)
+    est_up = estimate_train_state(10, [Report(0, 5, 120), Report(10, 25, 110)], fog="clear")
+    assert est_up.implausible_jump_detected is True
+    assert est_up.contradictory_reports_detected is True
+    assert est_up.drift_rate == pytest.approx(FOG_PRESETS["clear"]["g"])
+    assert est_up.sigma_conflict == pytest.approx(10.0)
+
+    # Downward: -20 min in 15 min (1.33 >= 1.0, |dd| >= 15)
+    est_down = estimate_train_state(15, [Report(0, 35, 120), Report(15, 15, 105)], fog="clear")
+    assert est_down.implausible_jump_detected is True
+    assert est_down.contradictory_reports_detected is True
+    assert est_down.drift_rate == pytest.approx(FOG_PRESETS["clear"]["g"])
+
+
+def test_identical_timestamp_conflicting_delays_choose_conservative_extreme():
+    # leg1 (feeder) picks max delay (45); leg2 (connecting) picks min delay (5)
+    r_conflict = [Report(60, 45, 100), Report(60, 5, 100)]
+    est1 = estimate_train_state(60, r_conflict, fog="clear", leg="leg1")
+    est2 = estimate_train_state(60, r_conflict, fog="clear", leg="leg2")
+
+    assert est1.duplicate_conflict_detected is True
+    assert est1.contradictory_reports_detected is True
+    assert est1.last_delay_min == pytest.approx(45.0)
+    assert est1.sigma_conflict == pytest.approx(20.0)
+
+    assert est2.duplicate_conflict_detected is True
+    assert est2.contradictory_reports_detected is True
+    assert est2.last_delay_min == pytest.approx(5.0)
+    assert est2.sigma_conflict == pytest.approx(20.0)
+
+    trip = Trip(gap_min=45, mct_min=20)
+    res = assess_connection(trip, 60, r_conflict, [Report(60, 0, 100)], fog="clear")
+    assert "leg1_contradictory_duplicate_reports" in res.uncertainty_reasons
+    assert "leg1_contradictory_reports" in res.uncertainty_reasons
+    assert res.uncertainty_level == UncertaintyLevel.HIGH.value
+
+
+def test_identical_timestamp_conflicting_status_prefers_disruption_or_unknown_and_flags():
+    trip = Trip(gap_min=45, mct_min=20)
+    r_cancel = [Report(60, 5, 100), Report(60, status=TrainStatus.CANCELLED)]
+    res_c = assess_connection(trip, 60, r_cancel, [Report(60, 0, 100)], fog="clear")
+    assert res_c.state == "DISRUPTED"
+    assert res_c.disruption_reason == "leg1_cancelled"
+    assert res_c.leg1.duplicate_conflict_detected is True
+    assert "leg1_contradictory_duplicate_reports" in res_c.uncertainty_reasons
+
+    r_unk = [Report(60, 5, 100), Report(60, status=TrainStatus.UNKNOWN)]
+    est_u = estimate_train_state(60, r_unk, fog="clear", leg="leg1")
+    assert est_u.operational_status == TrainStatus.UNKNOWN.value
+    assert est_u.duplicate_conflict_detected is True
+    assert est_u.contradictory_reports_detected is True
+
+
+def test_identical_timestamp_identical_delays_not_flagged():
+    reports = [Report(60, 15, 100), Report(60, 15, 100)]
+    est = estimate_train_state(60, reports, fog="clear")
+    assert est.duplicate_conflict_detected is False
+    assert est.contradictory_reports_detected is False
+    assert est.sigma_conflict == 0.0
+    assert est.last_delay_min == pytest.approx(15.0)
+
+
+def test_out_of_order_report_does_not_produce_optimistic_recovery_slope():
+    # Out-of-order late insertion of an older report (t=30, delay=30) after (t=60, delay=20)
+    reports = [Report(60, 20, 140), Report(30, 30, 170)]
+    est = estimate_train_state(60, reports, fog="clear")
+    assert est.out_of_order_detected is True
+    # Negative recovery slope must be suppressed when out_of_order is True
+    assert est.drift_rate == pytest.approx(FOG_PRESETS["clear"]["g"])
+
+    trip = Trip(gap_min=45, mct_min=20)
+    res = assess_connection(trip, 60, reports, [Report(60, 0, 140)], fog="clear")
+    assert "leg1_out_of_order_reports" in res.uncertainty_reasons
+
+
+def test_missing_observations_break_contiguous_tail_without_false_oscillation():
+    # Gap of UNKNOWN and None delay between earlier alternating values and latest clean reports
+    reports = [
+        Report(0, 10, 240),
+        Report(30, 30, 210),
+        Report(60, status=TrainStatus.UNKNOWN),
+        Report(90, 10, 150),
+        Report(120, 15, 120),
+    ]
+    est = estimate_train_state(120, reports, fog="clear")
+    assert est.oscillating_reports_detected is False
+    assert est.contradictory_reports_detected is False
+
+    reports_none = [
+        Report(0, 10, 240),
+        Report(30, 30, 210),
+        Report(60, delay_min=None),
+        Report(90, 10, 150),
+        Report(120, 15, 120),
+    ]
+    est_n = estimate_train_state(120, reports_none, fog="clear")
+    assert est_n.oscillating_reports_detected is False
+    assert est_n.contradictory_reports_detected is False
+
+
+def test_recovery_from_contradictory_and_oscillating_to_consistent_reporting():
+    assert CONSISTENT_CLEAR_COUNT == 3
+
+    # Duplicate conflict at t=0 clears after 3 distinct consistent timestamps (10, 20, 30)
+    base_dup = [Report(0, 5, 200), Report(0, 30, 200), Report(10, 15, 190), Report(20, 16, 180)]
+    assert estimate_train_state(20, base_dup, fog="clear").duplicate_conflict_detected is True
+    cleared_dup = base_dup + [Report(30, 17, 170)]
+    assert estimate_train_state(30, cleared_dup, fog="clear").duplicate_conflict_detected is False
+
+    # Implausible jump 0->10 (+25) clears after 3 consistent transitions (10->20, 20->30, 30->40)
+    base_jmp = [Report(0, 5, 200), Report(10, 30, 190), Report(20, 31, 180), Report(30, 32, 170)]
+    assert estimate_train_state(30, base_jmp, fog="clear").implausible_jump_detected is True
+    cleared_jmp = base_jmp + [Report(40, 33, 160)]
+    assert estimate_train_state(40, cleared_jmp, fog="clear").implausible_jump_detected is False
+
+    # Oscillation clears once trailing reports show 3 consistent non-reversing transitions
+    osc = [Report(0, 10, 240), Report(30, 25, 210), Report(60, 10, 180), Report(90, 25, 150), Report(120, 26, 120)]
+    assert estimate_train_state(120, osc, fog="clear").oscillating_reports_detected is True
+    cleared_osc = osc + [Report(150, 27, 90), Report(180, 28, 60)]
+    assert estimate_train_state(180, cleared_osc, fog="clear").oscillating_reports_detected is False
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B.1.1 adversarial fix-pass regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_short_terminated_metadata_conflict_detected_and_conservative():
+    trip = Trip(gap_min=45, mct_min=20, transfer_stn="CNB", dest_stn="PRYJ")
+    r_non = Report(60, 10, 120, status=TrainStatus.SHORT_TERMINATED, terminated_at="CNB")
+    r_dis = Report(60, 10, 120, status=TrainStatus.SHORT_TERMINATED, terminated_at="AGC")
+    r2 = [Report(60, 0, 120)]
+
+    for pair in ([r_non, r_dis], [r_dis, r_non]):
+        res = assess_connection(trip, 60, pair, r2, fog="clear")
+        assert res.state == "DISRUPTED"
+        assert res.disruption_reason == "leg1_short_terminated"
+        assert res.leg1.duplicate_conflict_detected is True
+        assert res.leg1.status_conflict_detected is True
+        assert res.leg1.terminated_at == "AGC"
+        assert "leg1_contradictory_duplicate_reports" in res.uncertainty_reasons
+        assert "leg1_status_conflict_reports" in res.uncertainty_reasons
+
+    # terminated_before_transfer disagreement with same delay and status
+    r_ok = Report(60, 10, 120, status=TrainStatus.SHORT_TERMINATED, terminated_before_transfer=False)
+    r_bad = Report(60, 10, 120, status=TrainStatus.SHORT_TERMINATED, terminated_before_transfer=True)
+    res_flag = assess_connection(trip, 60, [r_ok, r_bad], r2, fog="clear")
+    assert res_flag.state == "DISRUPTED"
+    assert res_flag.leg1.status_conflict_detected is True
+
+
+def test_oscillation_clears_only_after_three_post_reversal_transitions():
+    # Reversal 1: 30->60 (-15), Reversal 2: 60->90 (+15).
+    base = [Report(0, 10, 240), Report(30, 25, 210), Report(60, 10, 180), Report(90, 25, 150)]
+    expected = {0: True, 1: True, 2: True, 3: False}
+    for extra_n, want in expected.items():
+        reps = list(base) + [Report(90 + k * 30, 25, 150 - k * 30) for k in range(1, extra_n + 1)]
+        est = estimate_train_state(reps[-1].t_min, reps, fog="clear")
+        assert est.oscillating_reports_detected is want, f"extra_n={extra_n}: got {est.oscillating_reports_detected}"
+
+
+def test_status_only_and_null_conflicts_widen_uncertainty_range_and_preserve_distinction():
+    trip = Trip(gap_min=45, mct_min=20, transfer_stn="CNB", dest_stn="PRYJ")
+    r2 = [Report(60, 0, 120)]
+
+    # 1. RUNNING(10) + non-disrupting SHORT_TERMINATED(CNB, 10)
+    res_st = assess_connection(
+        trip,
+        60,
+        [Report(60, 10, 120, status="RUNNING"), Report(60, 10, 120, status="SHORT_TERMINATED", terminated_at="CNB")],
+        r2,
+        fog="clear",
+    )
+    assert res_st.leg1.status_conflict_detected is True
+    assert res_st.leg1.sigma_conflict_numeric == 0.0
+    assert res_st.leg1.sigma_conflict_status == pytest.approx(STATUS_CONFLICT_MIN_SIGMA_MIN)
+    assert res_st.leg1.sigma_conflict == pytest.approx(STATUS_CONFLICT_MIN_SIGMA_MIN)
+    assert res_st.risk_score_range[1] > res_st.risk_score_range[0]
+    assert res_st.risk_score_range[0] <= res_st.risk_score <= res_st.risk_score_range[1]
+    assert "leg1_status_conflict_reports" in res_st.uncertainty_reasons
+    assert res_st.state != "SAFE"
+
+    # 2. RUNNING(10) + RUNNING(None)
+    res_null = assess_connection(
+        trip, 60, [Report(60, 10, 120, status="RUNNING"), Report(60, None, 120, status="RUNNING")], r2, fog="clear"
+    )
+    assert res_null.leg1.status_conflict_detected is True
+    assert res_null.leg1.sigma_conflict_numeric == 0.0
+    assert res_null.leg1.sigma_conflict == pytest.approx(STATUS_CONFLICT_MIN_SIGMA_MIN)
+    assert res_null.risk_score_range[1] > res_null.risk_score_range[0]
+
+    # 3. Past RUNNING(10) + UNKNOWN(None) followed by RUNNING(12)
+    res_past = assess_connection(
+        trip,
+        10,
+        [Report(0, 10, 130, status="RUNNING"), Report(0, None, None, status="UNKNOWN"), Report(10, 12, 120, status="RUNNING")],
+        [Report(10, 0, 120)],
+        fog="clear",
+    )
+    assert res_past.leg1.status_conflict_detected is True
+    assert res_past.leg1.sigma_conflict == pytest.approx(STATUS_CONFLICT_MIN_SIGMA_MIN)
+    assert res_past.risk_score_range[1] > res_past.risk_score_range[0]
+
+    # 4. RUNNING(10) + UNKNOWN(10) stays UNKNOWN with status conflict recorded
+    res_unk = assess_connection(
+        trip, 60, [Report(60, 10, 120, status="RUNNING"), Report(60, 10, 120, status="UNKNOWN")], r2, fog="clear"
+    )
+    assert res_unk.state == "UNKNOWN"
+    assert res_unk.risk_score is None
+    assert res_unk.leg1.status_conflict_detected is True
+    assert res_unk.leg1.sigma_conflict_status == pytest.approx(STATUS_CONFLICT_MIN_SIGMA_MIN)
+
+    # 5. Continuity across shortfall = 0 under status-only conflict & no drop at shortfall >= 0
+    delays = [24.99, 25.0, 25.01]
+    pts = [
+        assess_connection(
+            trip,
+            60,
+            [Report(60, d, 0, status="RUNNING"), Report(60, d, 0, status="SHORT_TERMINATED", terminated_at="CNB")],
+            [Report(60, 0, 0)],
+            fog="clear",
+        )
+        for d in delays
+    ]
+    assert pts[1].risk_score == pytest.approx(0.5)
+    assert pts[0].risk_score < pts[1].risk_score < pts[2].risk_score
+    assert abs(pts[2].risk_score_range[0] - pts[0].risk_score_range[0]) < 0.01
+    assert abs(pts[2].risk_score_range[1] - pts[0].risk_score_range[1]) < 0.01
+    clean_above = assess_connection(trip, 60, [Report(60, 35.0, 0)], [Report(60, 0, 0)], fog="clear")
+    st_above = assess_connection(
+        trip,
+        60,
+        [Report(60, 35.0, 0, status="RUNNING"), Report(60, 35.0, 0, status="SHORT_TERMINATED", terminated_at="CNB")],
+        [Report(60, 0, 0)],
+        fog="clear",
+    )
+    assert st_above.risk_score == pytest.approx(clean_above.risk_score)
+
+
+def test_representative_selection_is_deterministic_under_reversed_input_order():
+    # leg1: equal delay, different run_left_min -> picks larger run_left_min (200) regardless of order
+    a1, b1 = Report(60, 10, 10, source="a"), Report(60, 10, 200, source="b")
+    e1_fwd = estimate_train_state(60, [a1, b1], fog="dense", leg="leg1")
+    e1_rev = estimate_train_state(60, [b1, a1], fog="dense", leg="leg1")
+    assert e1_fwd.mu == pytest.approx(e1_rev.mu)
+    assert e1_fwd.run_left_min == pytest.approx(200.0)
+    assert e1_fwd.run_left_min == pytest.approx(e1_rev.run_left_min)
+    assert e1_fwd.source == e1_rev.source == "b"
+
+    # leg2: equal delay, different run_left_min -> picks smaller run_left_min (10) regardless of order
+    e2_fwd = estimate_train_state(60, [a1, b1], fog="dense", leg="leg2")
+    e2_rev = estimate_train_state(60, [b1, a1], fog="dense", leg="leg2")
+    assert e2_fwd.mu == pytest.approx(e2_rev.mu)
+    assert e2_fwd.run_left_min == pytest.approx(10.0)
+    assert e2_fwd.source == e2_rev.source == "a"
+
+    # RUNNING vs non-disrupting SHORT_TERMINATED with equal delay -> always picks SHORT_TERMINATED
+    r_run = Report(60, 10, 120, status="RUNNING", source="a")
+    r_st = Report(60, 10, 120, status="SHORT_TERMINATED", terminated_at="CNB", source="b")
+    es_fwd = estimate_train_state(60, [r_run, r_st], fog="clear", transfer_stn="CNB", leg="leg1")
+    es_rev = estimate_train_state(60, [r_st, r_run], fog="clear", transfer_stn="CNB", leg="leg1")
+    assert es_fwd.operational_status == es_rev.operational_status == TrainStatus.SHORT_TERMINATED.value
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B.2–3B.5 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_multipoint_theil_sen_resists_single_noisy_drop_and_respects_guards():
+    # 4 flat 10-min reports then 1 drop to 0 -> 6/10 pairwise slopes are 0.0 -> median = 0.0 (no optimistic recovery)
+    flat_then_drop = [
+        Report(0, 10, 200),
+        Report(20, 10, 180),
+        Report(40, 10, 160),
+        Report(60, 10, 140),
+        Report(80, 0, 120),
+    ]
+    est = estimate_train_state(80, flat_then_drop, fog="clear")
+    assert est.trend_points_used == 5
+    assert est.trend_method == "theil_sen_blended"
+    assert est.drift_rate == pytest.approx(0.0)
+
+    # Linear worsening across 4 points (+0.30 min/min)
+    rising = [Report(0, 5, 200), Report(20, 11, 180), Report(40, 17, 160), Report(60, 23, 140)]
+    est_r = estimate_train_state(60, rising, fog="clear")
+    assert est_r.trend_points_used == 4
+    assert est_r.drift_rate == pytest.approx(0.15)  # 0.5*0 + 0.5*0.30
+
+    # UNKNOWN gap, None gap, and >120 min gap stop the contiguous trend window
+    for gapped in (
+        [Report(0, 50, 240), Report(30, status=TrainStatus.UNKNOWN), Report(60, 10, 180), Report(90, 10, 150)],
+        [Report(0, 50, 240), Report(30, delay_min=None), Report(60, 10, 180), Report(90, 10, 150)],
+        [Report(0, 50, 300), Report(200, 10, 100), Report(230, 10, 70)],
+    ):
+        eg = estimate_train_state(gapped[-1].t_min, gapped, fog="clear")
+        assert eg.trend_points_used == 2
+        assert eg.drift_rate == pytest.approx(0.0)
+
+    # Duplicate conflict suppresses trend to prior
+    est_dup = estimate_train_state(60, [Report(0, 5, 200), Report(60, 10, 140), Report(60, 20, 140)], fog="moderate")
+    assert est_dup.trend_method == "suppressed_anomaly"
+    assert est_dup.drift_rate == pytest.approx(FOG_PRESETS["moderate"]["g"])
+
+    # Out-of-order 3-point insertion suppresses negative recovery slope
+    est_ooo = estimate_train_state(60, [Report(0, 30, 200), Report(60, 20, 140), Report(30, 25, 170)], fog="clear")
+    assert est_ooo.out_of_order_detected is True
+    assert est_ooo.drift_rate == pytest.approx(0.0)
+
+    # Span < MIN_RECOVERY_DT_MIN rejects negative recovery
+    est_short = estimate_train_state(5, [Report(0, 20, 120), Report(5, 15, 115)], fog="clear")
+    assert est_short.drift_rate == pytest.approx(0.0)
+
+
+def test_correlation_boundaries_default_and_numerical_stability():
+    trip = Trip(gap_min=45, mct_min=20, mct_sd_frac=0.0)
+    r2 = [Report(60, 0, 120)]
+
+    # Default rho=None equals rho=0.0 and labels source
+    r_def = assess_connection(trip, 60, [Report(60, 10, 120)], r2, fog="clear")
+    r_zero = assess_connection(trip, 60, [Report(60, 10, 120)], r2, fog="clear", rho=0.0)
+    assert r_def.rho_used == 0.0
+    assert r_def.rho_source == "default_independent_unverified"
+    assert r_zero.rho_source == "caller_supplied"
+    assert r_def.risk_score == pytest.approx(r_zero.risk_score)
+
+    # rho = 1.0 with equal sigmas and mct_sd = 0 -> zero variance, no domain error
+    assert p_miss(trip, 10.0, 5.0, 0.0, 5.0, rho=1.0) == 0.0   # shortfall = -15
+    assert p_miss(trip, 25.0, 5.0, 0.0, 5.0, rho=1.0) == 0.5   # shortfall = 0
+    assert p_miss(trip, 30.0, 5.0, 0.0, 5.0, rho=1.0) == 1.0   # shortfall = +5
+    # Floating-point rounding check at rho = 1.0 with non-dyadic sigmas
+    assert p_miss(trip, 25.0, 0.3, 0.0, 0.3, rho=1.0) == 0.5
+
+    # Shortfall < 0: higher rho shrinks sd -> lower tail risk; Shortfall > 0: higher rho -> higher tail risk
+    trip_m = Trip(gap_min=45, mct_min=20, mct_sd_frac=0.1)
+    p_neg_m1 = p_miss(trip_m, 15.0, 8.0, 0.0, 8.0, rho=-1.0)
+    p_neg_0 = p_miss(trip_m, 15.0, 8.0, 0.0, 8.0, rho=0.0)
+    p_neg_p1 = p_miss(trip_m, 15.0, 8.0, 0.0, 8.0, rho=1.0)
+    assert p_neg_m1 > p_neg_0 > p_neg_p1
+
+    p_pos_m1 = p_miss(trip_m, 35.0, 8.0, 0.0, 8.0, rho=-1.0)
+    p_pos_0 = p_miss(trip_m, 35.0, 8.0, 0.0, 8.0, rho=0.0)
+    p_pos_p1 = p_miss(trip_m, 35.0, 8.0, 0.0, 8.0, rho=1.0)
+    assert p_pos_p1 > p_pos_0 > p_pos_m1
+
+    # Conflicting reports on both legs do NOT cancel out at rho = 1.0, and no false SAFE
+    r1_c = [Report(60, 0, 0), Report(60, 10, 0)]
+    r2_c = [Report(60, 0, 0), Report(60, 10, 0)]
+    res_c = assess_connection(trip, 60, r1_c, r2_c, fog="clear", rho=1.0)
+    assert res_c.base_sd > 0.0
+    assert res_c.risk_score_range[0] <= res_c.risk_score <= res_c.risk_score_range[1]
+    assert res_c.state != "SAFE"
+
+    # Conditional leg 2 ignores caller-supplied positive rho
+    res_cond = assess_connection(trip, 60, [Report(60, 10, 120)], [], fog="clear", rho=0.8)
+    assert res_cond.rho_used == 0.0
+    assert res_cond.rho_source == "ignored_conditional_leg2"
+
+    # Invalid rho values rejected
+    for bad in (-1.01, 1.01, float("nan"), float("inf"), float("-inf"), True, "0.5x"):
+        with pytest.raises(ValueError):
+            p_miss(trip, 10.0, 5.0, 0.0, 5.0, rho=bad)
+        with pytest.raises(ValueError):
+            assess_connection(trip, 60, [Report(60, 10, 120)], r2, rho=bad)
+
+
+def test_continuous_visibility_interpolation_is_smooth_bounded_and_monotone():
+    # Clamping at <= 200 m and >= 1200 m
+    p_low, src_low = interpolate_fog_params(0.0, "clear")
+    assert src_low == "visibility_interpolated"
+    assert p_low == FOG_PRESETS["dense"]
+    p_200, _ = interpolate_fog_params(200.0, "clear")
+    assert p_200 == FOG_PRESETS["dense"]
+    p_1200, _ = interpolate_fog_params(1200.0, "dense")
+    assert p_1200 == FOG_PRESETS["clear"]
+    p_hi, _ = interpolate_fog_params(10000.0, "dense")
+    assert p_hi == FOG_PRESETS["clear"]
+
+    # Midpoint interpolation
+    p_350, _ = interpolate_fog_params(350.0)
+    assert p_350["g"] == pytest.approx(0.5 * (FOG_PRESETS["dense"]["g"] + FOG_PRESETS["moderate"]["g"]))
+
+    # Smoothness across old category boundaries (200, 500, 1000 m) and monotonicity
+    trip = Trip(gap_min=45, mct_min=20)
+    for boundary in (200.0, 500.0, 1000.0):
+        pa, _ = interpolate_fog_params(boundary - 0.1)
+        pb, _ = interpolate_fog_params(boundary + 0.1)
+        assert abs(pa["g"] - pb["g"]) < 1e-4
+        ra = assess_connection(trip, 60, [Report(60, 15, 120)], [Report(60, 0, 120)], visibility_m=boundary - 0.1)
+        rb = assess_connection(trip, 60, [Report(60, 15, 120)], [Report(60, 0, 120)], visibility_m=boundary + 0.1)
+        assert abs(ra.risk_score - rb.risk_score) < 1e-3
+
+    # Missing visibility uses fallback_fog (never infers dense fog)
+    p_none, src_none = interpolate_fog_params(None, fallback_fog="light")
+    assert src_none == "preset_fallback"
+    assert p_none == FOG_PRESETS["light"]
+
+    # Invalid visibility values rejected
+    for bad in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            interpolate_fog_params(bad)
+        with pytest.raises(ValueError):
+            estimate_train_state(60, [], visibility_m=bad)
+
+    # Explicit fog_leg2 with visibility_m_leg2=None does NOT inherit feeder dense visibility
+    res = assess_connection(
+        trip,
+        60,
+        [Report(60, 10, 120)],
+        [Report(60, 0, 120)],
+        fog="dense",
+        fog_leg2="light",
+        visibility_m=100.0,
+        visibility_m_leg2=None,
+    )
+    assert res.leg1.fog_param_source == "visibility_interpolated"
+    assert res.leg2.fog_param_source == "preset_fallback"
+    assert res.leg2.visibility_m_used is None
+
+
+
 

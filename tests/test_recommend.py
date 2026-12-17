@@ -385,3 +385,82 @@ def test_ddb_pagination_retrieves_more_than_100_records_and_guards_loops():
     assert rl.timetableError == "dynamodb_pagination_loop_detected"
     assert [o["train"] for o in rl.options] == ["L1"]
 
+
+# ---------------------------------------------------------------------------
+# Phase 3A carry-over regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_weights",
+    [
+        {"wait_min": -1.0},
+        {"wait_min": float("nan")},
+        {"wait_min": float("inf")},
+        {"wait_min": float("-inf")},
+        {"wait_min": True},
+        {"wait_min": False},
+        {"wait_min": None},
+        {"wait_min": "abc"},
+        {"nonexistent_key": 10.0},
+        "not-a-dict",
+    ],
+)
+def test_rank_weights_rejects_invalid_values_on_all_entry_points(bad_weights):
+    rows = [{"station": "CNB", "depMin": 960, "train": "1", "name": "T", "destination": "PRYJ"}]
+    with pytest.raises(ValueError, match="rank_weights"):
+        _evaluate_candidates(rows, "CNB", 900, 20, rank_weights=bad_weights)
+    with pytest.raises(ValueError, match="rank_weights"):
+        recommend_services_from_csv("CNB", 900, 20, rank_weights=bad_weights)
+    with pytest.raises(ValueError, match="rank_weights"):
+        recommend_services(None, "CNB", 900, 20, rank_weights=bad_weights)
+
+
+def test_rank_weights_valid_overrides_exposed_on_public_entry_points():
+    # Zero wait_min accepted; high intermediate_stop penalty works through recommend_services_from_csv / recommend_services
+    res_csv = recommend_services_from_csv("CNB", 880, 20, destination="PRYJ", rank_weights={"wait_min": 0.0})
+    assert len(res_csv.options) > 0
+
+    ddb = MagicMock()
+    ddb.query.return_value = {
+        "Items": [
+            {"station": "CNB", "depKey": "0930#A", "depMin": 930, "train": "A", "name": "Via", "destination": "HWH", "stops": ["PRYJ"]},
+            {"station": "CNB", "depKey": "0990#B", "depMin": 990, "train": "B", "name": "Exact", "destination": "PRYJ"},
+        ]
+    }
+    res_ddb = recommend_services(ddb, "CNB", 900, 20, destination="PRYJ", rank_weights={"intermediate_stop": 500.0})
+    assert [o["train"] for o in res_ddb.options] == ["B", "A"]
+
+
+@pytest.mark.parametrize("neg_stale", [-0.1, -30, -120.0])
+def test_negative_stale_min_treated_as_clock_skew(neg_stale):
+    rows = [{"station": "CNB", "depMin": 960, "train": "1", "name": "T", "destination": "PRYJ"}]
+    res = _evaluate_candidates(
+        rows, "CNB", 900, 20, destination="PRYJ",
+        status_lookup={"1": {"status": "RUNNING", "delay_min": 0, "stale_min": neg_stale}},
+        is_demo_timetable=False,
+    )
+    opt = res.options[0]
+    assert opt["statusClockSkew"] is True
+    assert opt["statusVerified"] is False
+    assert opt["isConfirmedService"] is False
+    assert opt["dataConfidence"] == "LOW"
+    assert "backup_status_clock_skew" in opt["uncertaintyLabels"]
+
+
+def test_stale_min_zero_valid_and_bool_treated_as_stale():
+    rows = [{"station": "CNB", "depMin": 960, "train": "1", "name": "T", "destination": "PRYJ"}]
+    ok = _evaluate_candidates(
+        rows, "CNB", 900, 20, destination="PRYJ",
+        status_lookup={"1": {"status": "RUNNING", "delay_min": 0, "stale_min": 0}},
+        is_demo_timetable=False,
+    ).options[0]
+    assert ok["statusVerified"] is True and ok["statusClockSkew"] is False
+
+    bad_bool = _evaluate_candidates(
+        rows, "CNB", 900, 20, destination="PRYJ",
+        status_lookup={"1": {"status": "RUNNING", "delay_min": 0, "stale_min": True}},
+        is_demo_timetable=False,
+    ).options[0]
+    assert bad_bool["statusStale"] is True and bad_bool["statusVerified"] is False
+

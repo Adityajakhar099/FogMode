@@ -235,6 +235,28 @@ class RecommendationResult:
         return asdict(self)
 
 
+def _validate_rank_weights(rank_weights: Optional[Dict[str, float]]) -> Dict[str, float]:
+    """Return merged ranking weights after verifying every override is finite and non-negative."""
+    weights = dict(DEFAULT_RANK_WEIGHTS)
+    if rank_weights is None:
+        return weights
+    if not isinstance(rank_weights, dict):
+        raise ValueError("rank_weights must be a dict or None")
+    for key, val in rank_weights.items():
+        if key not in DEFAULT_RANK_WEIGHTS:
+            raise ValueError(f"Unknown rank_weights key: {key!r}")
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"rank_weights[{key!r}] must be a finite, non-negative number")
+        try:
+            f = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"rank_weights[{key!r}] must be a finite, non-negative number") from exc
+        if not isfinite(f) or f < 0.0:
+            raise ValueError(f"rank_weights[{key!r}] must be a finite, non-negative number")
+        weights[key] = f
+    return weights
+
+
 def _evaluate_candidates(
     rows: Sequence[Dict[str, Any]],
     station: str,
@@ -266,7 +288,7 @@ def _evaluate_candidates(
     ):
         raise ValueError("safety_margin_min must be a finite, non-negative number")
     safety = float(safety_margin_min)
-    weights = {**DEFAULT_RANK_WEIGHTS, **(rank_weights or {})}
+    weights = _validate_rank_weights(rank_weights)
 
     stn = _norm_stn(station) or ""
     target_dest = _norm_stn(destination)
@@ -461,11 +483,20 @@ def _evaluate_candidates(
                     except (TypeError, ValueError):
                         status_stale = True
                 elif raw_status.get("stale_min") is not None:
-                    try:
-                        s_val = float(raw_status["stale_min"])
-                        status_stale = (not isfinite(s_val)) or s_val >= stale_threshold_min
-                    except (TypeError, ValueError):
+                    raw_sm = raw_status["stale_min"]
+                    if isinstance(raw_sm, bool):
                         status_stale = True
+                    else:
+                        try:
+                            s_val = float(raw_sm)
+                            if not isfinite(s_val):
+                                status_stale = True
+                            elif s_val < 0.0:
+                                status_clock_skew = True
+                            else:
+                                status_stale = s_val >= stale_threshold_min
+                        except (TypeError, ValueError):
+                            status_stale = True
 
                 if op_status == TrainStatus.CANCELLED.value:
                     saw_cancelled = True
@@ -696,8 +727,10 @@ def recommend_services_from_csv(
     timetable_stale: bool = False,
     feeder_eta_uncertain: bool = False,
     csv_path: Optional[Path] = None,
+    rank_weights: Optional[Dict[str, float]] = None,
 ) -> RecommendationResult:
     """Return a structured `RecommendationResult` using the local curated demo CSV."""
+    _validate_rank_weights(rank_weights)
     stn = _norm_stn(station) or ""
     rows, malformed, _ = _load_csv_rows(stn, csv_path=csv_path)
     return _evaluate_candidates(
@@ -717,6 +750,7 @@ def recommend_services_from_csv(
         timetable_stale=timetable_stale,
         feeder_eta_uncertain=feeder_eta_uncertain,
         pre_malformed_count=malformed,
+        rank_weights=rank_weights,
     )
 
 
@@ -735,8 +769,10 @@ def recommend_services(
     timetable_stale: bool = False,
     feeder_eta_uncertain: bool = False,
     csv_path: Optional[Path] = None,
+    rank_weights: Optional[Dict[str, float]] = None,
 ) -> RecommendationResult:
     """Query DynamoDB timetable (falling back to curated demo CSV if empty) and return `RecommendationResult`."""
+    _validate_rank_weights(rank_weights)
     stn = _norm_stn(station) or ""
     ddb_rows, ddb_malformed, err = _query_ddb_station_rows(table, stn)
     if ddb_rows or ddb_malformed > 0:
@@ -758,6 +794,7 @@ def recommend_services(
             timetable_error=err,
             feeder_eta_uncertain=feeder_eta_uncertain,
             pre_malformed_count=ddb_malformed,
+            rank_weights=rank_weights,
         )
 
     csv_rows, csv_malformed, _ = _load_csv_rows(stn, csv_path=csv_path)
@@ -780,6 +817,7 @@ def recommend_services(
         timetable_error=err,
         feeder_eta_uncertain=feeder_eta_uncertain,
         pre_malformed_count=csv_malformed,
+        rank_weights=rank_weights,
     )
 
 

@@ -43,6 +43,8 @@ def render_alert(
     uncertainty_level: Optional[str] = None,
     status_unknown: bool = False,
     recommendation_note: Optional[str] = None,
+    weather_warning: Optional[str] = None,
+    weather_is_partial: bool = False,
 ) -> Tuple[str, str]:
     head = HEADLINES.get(state, "Connection update")
     if state == "DISRUPTED":
@@ -94,7 +96,11 @@ def render_alert(
     if uncertainty_level in ("HIGH", "INSUFFICIENT_DATA") and state != "DISRUPTED":
         lines.append(f"Uncertainty is currently {uncertainty_level.replace('_', ' ').lower()}.")
     if visibility_m is not None:
-        lines.append(f"Route forecast visibility ahead: ~{round(visibility_m)} m ({trip.get('fog', 'dense')} fog).")
+        fog_cat = trip.get("effectiveFog", trip.get("fog", "dense"))
+        partial_tag = " — partial coverage, do not assume confirmed clear" if weather_is_partial else ""
+        lines.append(f"Route forecast visibility ahead: ~{round(visibility_m)} m ({fog_cat}{partial_tag}).")
+    if weather_warning:
+        lines.append(weather_warning)
     if status_unknown or why.startswith("train operational status unknown"):
         lines.append(
             "Operational status for at least one train is currently unknown. "

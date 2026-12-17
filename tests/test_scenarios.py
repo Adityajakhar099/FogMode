@@ -148,9 +148,12 @@ def test_normal_journey_with_confirmed_leg2_is_safe():
 def test_feeder_delay_escalates_cleanly():
     ev = replay("feeder_delay")
     alerts = [e for e in ev if e["alert"]]
-    assert len(alerts) == 2
+    assert len(alerts) == 3
     assert alerts[0]["now"] == 60 and alerts[0]["state"] == "AT_RISK"
     assert alerts[1]["now"] == 90 and alerts[1]["state"] == "CRITICAL"
+    # Multi-point Theil-Sen smooths t=90's +7 bump (p=0.826 vs prior 2-pt 0.875), so
+    # R3 emits one material-increase alert 90 min later when risk reaches 0.990.
+    assert alerts[2]["now"] == 180 and alerts[2]["why"] == "risk increased materially"
     assert ev[-1]["state"] == "CRITICAL"
 
 

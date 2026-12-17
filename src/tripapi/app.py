@@ -22,6 +22,7 @@ from common.fogmode_risk import (
     PROFILE_MULTIPLIERS,
     TrainStatus,
     UncertaintyLevel,
+    _validate_rho,
     cautious_eta_delay,
 )
 from common.providers import SCENARIO_DIR
@@ -131,20 +132,41 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     scenario = str(body.get("scenario", "fog_patch"))
     email = str(body.get("email", "")).strip()
     use_live_weather = bool(body.get("useLiveWeather", False))
+    delay_correlation = None
+    if "delayCorrelation" in body and body["delayCorrelation"] is not None:
+        try:
+            delay_correlation = _validate_rho(body["delayCorrelation"])
+        except ValueError:
+            return _resp(400, {"error": "delayCorrelation must be a finite number in [-1, 1]."})
+
+    leg1_item: Dict[str, Any] = {
+        "train": str(leg1.get("train", "12424")),
+        "date": leg1_date_str,
+        "schedArr": str(leg1.get("schedArr", "14:00")),
+    }
+    if leg1.get("origin"):
+        leg1_item["origin"] = str(leg1["origin"]).strip().upper()
+    if isinstance(leg1.get("routeStations"), list) and leg1["routeStations"]:
+        leg1_item["routeStations"] = [str(s).strip().upper() for s in leg1["routeStations"] if str(s).strip()]
+
+    leg2_item: Dict[str, Any] = {
+        "train": str(leg2.get("train", "12418")),
+        "date": leg2_date_str,
+        "schedDep": str(leg2.get("schedDep", "14:45")),
+    }
+    if leg2.get("origin"):
+        leg2_item["origin"] = str(leg2["origin"]).strip().upper()
+    if isinstance(leg2.get("routeStations"), list) and leg2["routeStations"]:
+        leg2_item["routeStations"] = [str(s).strip().upper() for s in leg2["routeStations"] if str(s).strip()]
+    if "originatesAtTransfer" in leg2:
+        leg2_item["originatesAtTransfer"] = bool(leg2["originatesAtTransfer"])
 
     item = {
         "tripId": trip_id,
         "email": email,
-        "leg1": {
-            "train": str(leg1.get("train", "12424")),
-            "date": leg1_date_str,
-            "schedArr": str(leg1.get("schedArr", "14:00")),
-        },
-        "leg2": {
-            "train": str(leg2.get("train", "12418")),
-            "date": leg2_date_str,
-            "schedDep": str(leg2.get("schedDep", "14:45")),
-        },
+        "leg1": leg1_item,
+        "leg2": leg2_item,
+        **({"delayCorrelation": delay_correlation} if delay_correlation is not None else {}),
         "crossesMidnight": crosses_midnight,
         "transferStn": transfer_stn,
         "destStn": dest_stn,

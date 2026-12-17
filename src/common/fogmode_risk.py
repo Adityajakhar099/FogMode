@@ -81,7 +81,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from math import erf, isfinite, sqrt
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Uncalibrated heuristic presets (not derived from historical railway data).
 FOG_PRESETS = {
@@ -95,8 +95,29 @@ FOG_PRESETS = {
 MAX_POSITIVE_SLOPE = 0.30
 MIN_RECOVERY_DT_MIN = 10.0
 MAX_SLOPE_GAP_MIN = 120.0
+TREND_WINDOW_REPORTS = 5  # recent contiguous valid distinct-timestamp reports for Theil-Sen slope
 STALE_THRESHOLD_MIN = 45.0
 MAX_STALE_SIGMA_HORIZON_MIN = 360.0  # 6-hour cap on staleness sigma & cautious ETA growth
+
+# Uncalibrated piecewise-linear visibility anchor knots (meters -> FOG_PRESETS key).
+# Visibility <= 200 m clamps to dense; >= 1200 m clamps to clear.
+VISIBILITY_KNOTS: Tuple[Tuple[float, str], ...] = (
+    (200.0, "dense"),
+    (500.0, "moderate"),
+    (1000.0, "light"),
+    (1200.0, "clear"),
+)
+
+# Uncalibrated heuristic thresholds for contradictory / oscillating report detection.
+DUPLICATE_CONFLICT_TOL_MIN = 0.0   # differing delay (> tol) or status at identical t_min
+IMPLAUSIBLE_JUMP_RATE_UP = 1.5     # min added delay per elapsed min
+IMPLAUSIBLE_JUMP_RATE_DOWN = 1.0   # min recovered delay per elapsed min
+IMPLAUSIBLE_JUMP_ABS_MIN = 15.0    # minimum |delta_delay| to flag an implausible jump
+OSCILLATION_MIN_STEP_MIN = 10.0    # ignore small fluctuations below this amplitude
+OSCILLATION_MIN_REVERSALS = 2      # require >= 2 direction reversals (e.g. up-down-up)
+OSCILLATION_WINDOW_REPORTS = 6     # trailing contiguous valid reports inspected
+CONSISTENT_CLEAR_COUNT = 3         # consecutive post-anomaly consistent transitions/reports needed to clear flags
+STATUS_CONFLICT_MIN_SIGMA_MIN = 5.0  # uncalibrated heuristic sigma floor (min) when a status/null conflict has zero numeric spread
 
 PROFILE_MULTIPLIERS = {
     "easy": 0.75,
@@ -207,6 +228,71 @@ def classify_visibility_m(visibility_m: Optional[float]) -> str:
     return "dense"
 
 
+def interpolate_fog_params(
+    visibility_m: Optional[float],
+    fallback_fog: str = "dense",
+) -> Tuple[Dict[str, float], str]:
+    """Return `(params, source)` using continuous piecewise-linear visibility interpolation.
+
+    - When `visibility_m is None`, returns the configured `FOG_PRESETS[fallback_fog]`
+      with `source="preset_fallback"` (never infers dense fog from missing weather).
+    - Rejects booleans, non-finite values (`NaN`/`Infinity`), and negative visibilities.
+    - Clamps `<= 200 m` to `dense` and `>= 1200 m` to `clear`.
+    - All parameters (`g, s0, a, b, r, max_rec`) are uncalibrated heuristics and remain
+      continuous and monotone across visibility boundaries.
+    """
+    if visibility_m is None:
+        base = FOG_PRESETS.get(fallback_fog, FOG_PRESETS["dense"])
+        return dict(base), "preset_fallback"
+    if isinstance(visibility_m, bool):
+        raise ValueError("visibility_m must be a finite non-negative number or None")
+    try:
+        v = float(visibility_m)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("visibility_m must be a finite non-negative number or None") from exc
+    if not isfinite(v) or v < 0.0:
+        raise ValueError("visibility_m must be a finite non-negative number or None")
+
+    first_v, first_k = VISIBILITY_KNOTS[0]
+    if v <= first_v:
+        return dict(FOG_PRESETS[first_k]), "visibility_interpolated"
+    last_v, last_k = VISIBILITY_KNOTS[-1]
+    if v >= last_v:
+        return dict(FOG_PRESETS[last_k]), "visibility_interpolated"
+
+    for (v0, k0), (v1, k1) in zip(VISIBILITY_KNOTS, VISIBILITY_KNOTS[1:]):
+        if v0 <= v <= v1:
+            w = (v - v0) / (v1 - v0)
+            p0, p1 = FOG_PRESETS[k0], FOG_PRESETS[k1]
+            return {key: p0[key] + w * (p1[key] - p0[key]) for key in p0}, "visibility_interpolated"
+    return dict(FOG_PRESETS[last_k]), "visibility_interpolated"
+
+
+def _validate_rho(rho: Optional[float]) -> Optional[float]:
+    """Validate feeder/connecting delay correlation `rho` is `None` or finite in `[-1, 1]`."""
+    if rho is None:
+        return None
+    if isinstance(rho, bool):
+        raise ValueError("rho must be a finite number in [-1, 1]")
+    try:
+        val = float(rho)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rho must be a finite number in [-1, 1]") from exc
+    if not isfinite(val) or val < -1.0 or val > 1.0:
+        raise ValueError("rho must be a finite number in [-1, 1]")
+    return val
+
+
+def _diff_sd(sigma1: float, sigma2: float, rho_val: float, m_sd: float) -> float:
+    """Return `sqrt(max(0, sigma1^2 + sigma2^2 - 2*rho*sigma1*sigma2) + m_sd^2)`.
+
+    Uses `max(0.0, ...)` so floating-point rounding at `rho = 1, sigma1 == sigma2`
+    cannot yield negative variance.
+    """
+    diff_var = max(0.0, sigma1 * sigma1 + sigma2 * sigma2 - 2.0 * rho_val * sigma1 * sigma2)
+    return sqrt(diff_var + m_sd * m_sd)
+
+
 @dataclass
 class Trip:
     gap_min: float                      # sched dep (leg 2) - sched arr (leg 1) at interchange, minutes
@@ -277,6 +363,20 @@ class TrainEstimate:
     clock_skew_detected: bool = False
     out_of_order_detected: bool = False
     recovery_decayed: bool = False
+    contradictory_reports_detected: bool = False
+    oscillating_reports_detected: bool = False
+    duplicate_conflict_detected: bool = False
+    status_conflict_detected: bool = False
+    implausible_jump_detected: bool = False
+    sigma_conflict: float = 0.0
+    sigma_conflict_numeric: float = 0.0
+    sigma_conflict_status: float = 0.0
+    source: Optional[str] = None
+    kind: Optional[str] = None
+    trend_points_used: int = 0
+    trend_method: str = "prior_only"
+    fog_param_source: str = "preset_fallback"
+    visibility_m_used: Optional[float] = None
     terminated_at: Optional[str] = None
     terminated_before_transfer: Optional[bool] = None
     last_report_t: Optional[float] = None
@@ -309,6 +409,8 @@ class RiskAssessment:
     shortfall_min: Optional[float] = None
     conn_sigma_model_used: Optional[float] = None
     mct_sd: float = 0.0
+    rho_used: float = 0.0
+    rho_source: str = "default_independent_unverified"
     is_calibrated_probability: bool = False
     risk_score_kind: str = "uncalibrated_heuristic_score"
 
@@ -347,6 +449,223 @@ def is_leg2_short_terminated_disrupting(report: Report, dest_stn: Optional[str] 
     return True
 
 
+def _rep_tie_key(rep: Report, leg: str) -> Tuple[Any, ...]:
+    """Deterministic conservative tie-break key (higher tuple wins via `max`).
+
+    Documented conservative rules (arrival-order independent):
+      - For `leg1` (feeder): larger delay is worse; on equal delay, larger `run_left_min`
+        is worse (more horizon for positive drift and larger `sigma_model`).
+      - For `leg2` (connecting): smaller delay is worse (less cushion); on equal delay,
+        smaller `run_left_min` is worse.
+      - Prefer `SHORT_TERMINATED` over `RUNNING` to preserve termination metadata visibility.
+      - Final deterministic tie-breakers: `terminated_before_transfer is True`,
+        `terminated_at`, `source`, `kind`.
+    """
+    is_short = rep.status == TrainStatus.SHORT_TERMINATED.value
+    term_before = rep.terminated_before_transfer is True
+    term_at = rep.terminated_at or ""
+    if leg == "leg1":
+        delay_key = float(rep.delay_min) if rep.delay_min is not None else float("-inf")
+        run_key = float(rep.run_left_min) if rep.run_left_min is not None else -1.0
+    else:
+        delay_key = -float(rep.delay_min) if rep.delay_min is not None else float("-inf")
+        run_key = -float(rep.run_left_min) if rep.run_left_min is not None else float("-inf")
+    return (delay_key, run_key, is_short, term_before, term_at, rep.source, rep.kind)
+
+
+def _dedupe_reports_conservatively(
+    ordered: Sequence[Report],
+    leg: str,
+    is_disrupting_short_fn,
+    tol_min: float = DUPLICATE_CONFLICT_TOL_MIN,
+) -> Tuple[List[Report], List[Tuple[float, float, bool]]]:
+    """Collapse reports sharing the exact same `t_min` deterministically without trusting the last one.
+
+    Returns `(deduped_ordered, conflicts)` where each conflict is
+    `(t_min, delay_spread, has_status_conflict)`.
+    Identical duplicates are collapsed cleanly with no conflict. Conflicting statuses
+    prioritize disruption (`CANCELLED` > disrupting `SHORT_TERMINATED`) over `UNKNOWN`
+    over `RUNNING` / non-disrupting `SHORT_TERMINATED`. Disagreement on `SHORT_TERMINATED`
+    metadata (`terminated_at`, `terminated_before_transfer`, or `is_disrupting_short_fn`)
+    and mixed numeric/`None` delays are flagged as status conflicts. Ties within a tier
+    are resolved deterministically via `_rep_tie_key`.
+    """
+    groups: List[Tuple[float, List[Report]]] = []
+    for rep in ordered:
+        t = float(rep.t_min)
+        if groups and groups[-1][0] == t:
+            groups[-1][1].append(rep)
+        else:
+            groups.append((t, [rep]))
+
+    deduped: List[Report] = []
+    conflicts: List[Tuple[float, float, bool]] = []
+    for t, grp in groups:
+        if len(grp) == 1:
+            deduped.append(grp[0])
+            continue
+        statuses = {r.status for r in grp}
+        delays = [float(r.delay_min) for r in grp if r.delay_min is not None]
+        delay_spread = (max(delays) - min(delays)) if len(delays) >= 2 else 0.0
+        short_reps = [r for r in grp if r.status == TrainStatus.SHORT_TERMINATED.value]
+        short_conflict = (
+            len({bool(is_disrupting_short_fn(r)) for r in short_reps}) > 1
+            or len({(r.terminated_at or "", r.terminated_before_transfer) for r in short_reps}) > 1
+        )
+        has_status_conflict = (len(statuses) > 1) or short_conflict or (0 < len(delays) < len(grp))
+        has_conflict = has_status_conflict or (delay_spread > tol_min)
+        if has_conflict:
+            conflicts.append((t, delay_spread, has_status_conflict))
+
+        # Pick deterministic conservative representative.
+        cancelled = [r for r in grp if r.status == TrainStatus.CANCELLED.value]
+        short_dis = [r for r in grp if r.status == TrainStatus.SHORT_TERMINATED.value and is_disrupting_short_fn(r)]
+        unknown = [r for r in grp if r.status == TrainStatus.UNKNOWN.value]
+        running_with_delay = [
+            r for r in grp
+            if r.delay_min is not None and r not in cancelled and r not in short_dis and r not in unknown
+        ]
+        key_fn = lambda r: _rep_tie_key(r, leg)
+        if cancelled:
+            deduped.append(max(cancelled, key=key_fn))
+        elif short_dis:
+            deduped.append(max(short_dis, key=key_fn))
+        elif unknown:
+            deduped.append(max(unknown, key=key_fn))
+        elif running_with_delay:
+            deduped.append(max(running_with_delay, key=key_fn))
+        else:
+            deduped.append(max(grp, key=key_fn))
+    return deduped, conflicts
+
+
+def _detect_report_anomalies(
+    deduped: Sequence[Report],
+    conflicts: Sequence[Tuple[float, float, bool]],
+    is_disrupting_short_fn,
+) -> Tuple[bool, bool, bool, bool, float]:
+    """Return `(duplicate_conflict, status_conflict, implausible_jump, oscillating, extra_spread)`.
+
+    Flags clear automatically once `CONSISTENT_CLEAR_COUNT` genuinely post-anomaly
+    consistent transitions/timestamps follow an anomaly.
+    """
+    # 1. Duplicate-timestamp conflict within the latest CONSISTENT_CLEAR_COUNT distinct timestamps.
+    recent_times = {float(r.t_min) for r in deduped[-CONSISTENT_CLEAR_COUNT:]}
+    active_conflicts = [(t, sp, sc) for t, sp, sc in conflicts if t in recent_times]
+    dup_conflict = len(active_conflicts) > 0
+    status_conflict = any(sc for _, _, sc in active_conflicts)
+    conflict_spread = max((sp for _, sp, _ in active_conflicts), default=0.0)
+
+    # Extract trailing contiguous valid RUNNING (non-disrupting, numeric delay) tail.
+    tail: List[Report] = []
+    for r in reversed(deduped):
+        if (
+            r.delay_min is not None
+            and r.status in (TrainStatus.RUNNING.value, TrainStatus.SHORT_TERMINATED.value)
+            and not is_disrupting_short_fn(r)
+        ):
+            tail.append(r)
+            if len(tail) >= OSCILLATION_WINDOW_REPORTS:
+                break
+        else:
+            break
+    tail.reverse()
+
+    if len(tail) < 2:
+        return dup_conflict, status_conflict, False, False, conflict_spread
+
+    # 2. Implausible jumps within the last CONSISTENT_CLEAR_COUNT transitions.
+    implausible_jump = False
+    jump_spread = 0.0
+    jump_tail = tail[-(CONSISTENT_CLEAR_COUNT + 1):]
+    for prev, curr in zip(jump_tail, jump_tail[1:]):
+        dt = float(curr.t_min) - float(prev.t_min)
+        dd = float(curr.delay_min) - float(prev.delay_min)
+        if dt > 0.0 and abs(dd) >= IMPLAUSIBLE_JUMP_ABS_MIN:
+            if (dd > 0.0 and dd / dt >= IMPLAUSIBLE_JUMP_RATE_UP) or (
+                dd < 0.0 and abs(dd) / dt >= IMPLAUSIBLE_JUMP_RATE_DOWN
+            ):
+                implausible_jump = True
+                jump_spread = max(jump_spread, abs(dd))
+
+    # 3. Oscillation: >= OSCILLATION_MIN_REVERSALS sign flips among steps >= OSCILLATION_MIN_STEP_MIN.
+    #    Clears only after CONSISTENT_CLEAR_COUNT genuinely post-reversal transitions (i.e. strictly
+    #    after the transition `last_rev_idx` that completed the latest significant reversal).
+    deltas = [float(b.delay_min) - float(a.delay_min) for a, b in zip(tail, tail[1:])]
+    sig_entries = [(i, 1 if d > 0.0 else -1) for i, d in enumerate(deltas) if abs(d) >= OSCILLATION_MIN_STEP_MIN]
+    reversals = 0
+    last_rev_idx = -1
+    for (_, s1), (i2, s2) in zip(sig_entries, sig_entries[1:]):
+        if s1 != s2:
+            reversals += 1
+            last_rev_idx = i2
+    oscillating = False
+    osc_spread = 0.0
+    if reversals >= OSCILLATION_MIN_REVERSALS:
+        post_rev_transitions = (len(deltas) - 1) - last_rev_idx
+        oscillating = post_rev_transitions < CONSISTENT_CLEAR_COUNT
+        if oscillating:
+            d_vals = [float(r.delay_min) for r in tail]
+            osc_spread = max(d_vals) - min(d_vals)
+
+    extra_spread = max(conflict_spread, jump_spread, osc_spread)
+    return dup_conflict, status_conflict, implausible_jump, oscillating, extra_spread
+
+
+def _estimate_robust_slope(
+    deduped: Sequence[Report],
+    is_disrupting_short_fn,
+    max_points: int = TREND_WINDOW_REPORTS,
+) -> Tuple[Optional[float], float, int]:
+    """Compute a robust multi-point Theil-Sen median pairwise slope (min/min).
+
+    Walks backward from `deduped[-1]` over up to `max_points` contiguous valid
+    `RUNNING` (or non-disrupting `SHORT_TERMINATED`) numeric-delay reports, stopping at
+    any status disruption, `UNKNOWN`, `delay_min=None`, or gap `> MAX_SLOPE_GAP_MIN`.
+    Reduces identically to the 2-point slope when only 2 contiguous points exist.
+    Returns `(median_slope, total_span_min, n_points)`. Uncalibrated heuristic.
+    """
+    pts: List[Report] = []
+    for rep in reversed(deduped):
+        valid = (
+            rep.delay_min is not None
+            and rep.status in (TrainStatus.RUNNING.value, TrainStatus.SHORT_TERMINATED.value)
+            and not is_disrupting_short_fn(rep)
+        )
+        if not valid:
+            break
+        if pts:
+            dt_adj = float(pts[-1].t_min) - float(rep.t_min)
+            if dt_adj <= 0.0 or dt_adj > MAX_SLOPE_GAP_MIN:
+                break
+        pts.append(rep)
+        if len(pts) >= max_points:
+            break
+    pts.reverse()
+    if len(pts) < 2:
+        return None, 0.0, len(pts)
+
+    pairwise: List[float] = []
+    n = len(pts)
+    for i in range(n):
+        ti = float(pts[i].t_min)
+        di = float(pts[i].delay_min)
+        for j in range(i + 1, n):
+            dt = float(pts[j].t_min) - ti
+            if dt > 0.0:
+                s = (float(pts[j].delay_min) - di) / dt
+                if isfinite(s):
+                    pairwise.append(s)
+    if not pairwise:
+        return None, 0.0, n
+
+    pairwise.sort()
+    k = len(pairwise)
+    median_slope = pairwise[k // 2] if (k % 2 == 1) else 0.5 * (pairwise[k // 2 - 1] + pairwise[k // 2])
+    total_span = float(pts[-1].t_min) - float(pts[0].t_min)
+    return median_slope, total_span, n
+
+
 def estimate_train_state(
     now_min: float,
     reports: Sequence[Report],
@@ -356,10 +675,13 @@ def estimate_train_state(
     dest_stn: Optional[str] = None,
     leg: str = "leg1",
     out_of_order: bool = False,
+    visibility_m: Optional[float] = None,
 ) -> TrainEstimate:
     """Estimate a single train's operational status, data quality, delay, and uncertainty."""
     if now_min is None or isinstance(now_min, bool) or not isfinite(float(now_min)):
         raise ValueError("now_min must be a finite number")
+    if visibility_m is not None:
+        interpolate_fog_params(visibility_m, fallback_fog=fog)
     if not reports:
         return TrainEstimate(
             operational_status=TrainStatus.UNKNOWN.value,
@@ -376,20 +698,29 @@ def estimate_train_state(
             out_of_order_detected=bool(out_of_order),
         )
 
-    out_of_order = bool(out_of_order) or any(
-        float(reports[i].t_min) > float(reports[i + 1].t_min) for i in range(len(reports) - 1)
-    )
-    ordered = sorted(reports, key=lambda r: r.t_min)
-    last = ordered[-1]
-    raw_stale = float(now_min) - float(last.t_min)
-    clock_skew = raw_stale < 0.0
-    stale = max(0.0, raw_stale)
-    is_stale = stale >= stale_threshold_min
-
     def _is_disrupting_short(rep: Report) -> bool:
         if leg == "leg2":
             return is_leg2_short_terminated_disrupting(rep, dest_stn=dest_stn)
         return is_short_terminated_before_transfer(rep, transfer_stn=transfer_stn)
+
+    out_of_order = bool(out_of_order) or any(
+        float(reports[i].t_min) > float(reports[i + 1].t_min) for i in range(len(reports) - 1)
+    )
+    ordered = sorted(reports, key=lambda r: r.t_min)
+    deduped, dup_conflicts = _dedupe_reports_conservatively(ordered, leg, _is_disrupting_short)
+    dup_conflict, status_conflict, implausible_jump, oscillating, extra_spread = _detect_report_anomalies(
+        deduped, dup_conflicts, _is_disrupting_short
+    )
+    contradictory = dup_conflict or implausible_jump
+    sigma_conflict_numeric = 0.5 * extra_spread if (contradictory or oscillating) else 0.0
+    sigma_conflict_status = STATUS_CONFLICT_MIN_SIGMA_MIN if status_conflict else 0.0
+    sigma_conflict = max(sigma_conflict_numeric, sigma_conflict_status)
+
+    last = deduped[-1]
+    raw_stale = float(now_min) - float(last.t_min)
+    clock_skew = raw_stale < 0.0
+    stale = max(0.0, raw_stale)
+    is_stale = stale >= stale_threshold_min
 
     # Operational disruptions — never treated as ordinary delayed trains.
     if last.status == TrainStatus.CANCELLED.value:
@@ -407,6 +738,14 @@ def estimate_train_state(
             stale_exceeds_run_left=False,
             clock_skew_detected=clock_skew,
             out_of_order_detected=out_of_order,
+            contradictory_reports_detected=dup_conflict,
+            duplicate_conflict_detected=dup_conflict,
+            status_conflict_detected=status_conflict,
+            sigma_conflict=sigma_conflict,
+            sigma_conflict_numeric=sigma_conflict_numeric,
+            sigma_conflict_status=sigma_conflict_status,
+            source=last.source,
+            kind=last.kind,
             last_report_t=float(last.t_min),
             last_delay_min=None,
         )
@@ -426,6 +765,14 @@ def estimate_train_state(
             stale_exceeds_run_left=False,
             clock_skew_detected=clock_skew,
             out_of_order_detected=out_of_order,
+            contradictory_reports_detected=dup_conflict,
+            duplicate_conflict_detected=dup_conflict,
+            status_conflict_detected=status_conflict,
+            sigma_conflict=sigma_conflict,
+            sigma_conflict_numeric=sigma_conflict_numeric,
+            sigma_conflict_status=sigma_conflict_status,
+            source=last.source,
+            kind=last.kind,
             terminated_at=last.terminated_at,
             terminated_before_transfer=True if (leg == "leg1" or last.terminated_before_transfer is True) else False,
             last_report_t=float(last.t_min),
@@ -447,6 +794,14 @@ def estimate_train_state(
             stale_exceeds_run_left=False,
             clock_skew_detected=clock_skew,
             out_of_order_detected=out_of_order,
+            contradictory_reports_detected=dup_conflict,
+            duplicate_conflict_detected=dup_conflict,
+            status_conflict_detected=status_conflict,
+            sigma_conflict=sigma_conflict,
+            sigma_conflict_numeric=sigma_conflict_numeric,
+            sigma_conflict_status=sigma_conflict_status,
+            source=last.source,
+            kind=last.kind,
             last_report_t=float(last.t_min),
             last_delay_min=last.delay_min,
         )
@@ -467,39 +822,46 @@ def estimate_train_state(
             stale_exceeds_run_left=False,
             clock_skew_detected=clock_skew,
             out_of_order_detected=out_of_order,
+            contradictory_reports_detected=dup_conflict,
+            duplicate_conflict_detected=dup_conflict,
+            status_conflict_detected=status_conflict,
+            sigma_conflict=sigma_conflict,
+            sigma_conflict_numeric=sigma_conflict_numeric,
+            sigma_conflict_status=sigma_conflict_status,
+            source=last.source,
+            kind=last.kind,
             terminated_at=last.terminated_at,
             terminated_before_transfer=last.terminated_before_transfer,
             last_report_t=float(last.t_min),
             last_delay_min=None,
         )
 
-    p = FOG_PRESETS.get(fog, FOG_PRESETS["dense"])
+    p, fog_param_source = interpolate_fog_params(visibility_m, fallback_fog=fog)
+    vis_used = float(visibility_m) if visibility_m is not None else None
     run_left_missing = last.run_left_min is None
     base_run_left = max(0.0, float(last.run_left_min)) if last.run_left_min is not None else 0.0
     run_left = max(0.0, base_run_left - stale) if not run_left_missing else None
     stale_exceeds_run_left = (not run_left_missing) and (stale > base_run_left)
 
-    # Compute slope ONLY from the two immediately adjacent latest reports (never across
-    # cancellation, unknown-status, missing-delay, or long gaps).
+    # Compute robust multi-point Theil-Sen slope over up to TREND_WINDOW_REPORTS recent
+    # contiguous valid distinct-timestamp reports (never across disruptions, unknowns,
+    # missing delays, or gaps > MAX_SLOPE_GAP_MIN). Suppress when contradictory/oscillating.
     g = p["g"]
-    if len(ordered) >= 2:
-        prev = ordered[-2]
-        prev_valid = (
-            prev.delay_min is not None
-            and prev.status in (TrainStatus.RUNNING.value, TrainStatus.SHORT_TERMINATED.value)
-            and not _is_disrupting_short(prev)
-        )
-        if prev_valid:
-            dt = float(last.t_min) - float(prev.t_min)
-            if 0.0 < dt <= MAX_SLOPE_GAP_MIN:
-                slope = (float(last.delay_min) - float(prev.delay_min)) / dt
-                if slope >= 0.0:
-                    clamped_slope = min(slope, MAX_POSITIVE_SLOPE)
-                    g = 0.5 * g + 0.5 * clamped_slope
-                elif dt >= MIN_RECOVERY_DT_MIN:
-                    # Bounded recovery only when observed over a sufficient interval.
-                    clamped_slope = max(slope, -p["r"])
-                    g = 0.5 * g + 0.5 * clamped_slope
+    unreliable_trend = contradictory or oscillating
+    trend_points_used = 0
+    trend_method = "suppressed_anomaly" if unreliable_trend else "prior_only"
+    if not unreliable_trend and len(deduped) >= 2:
+        slope, total_span, trend_points_used = _estimate_robust_slope(deduped, _is_disrupting_short)
+        if slope is not None:
+            if slope >= 0.0:
+                clamped_slope = min(slope, MAX_POSITIVE_SLOPE)
+                g = 0.5 * g + 0.5 * clamped_slope
+                trend_method = "theil_sen_blended"
+            elif total_span >= MIN_RECOVERY_DT_MIN and not out_of_order:
+                # Bounded recovery only over a sufficient span and not from a late out-of-order insertion.
+                clamped_slope = max(slope, -p["r"])
+                g = 0.5 * g + 0.5 * clamped_slope
+                trend_method = "theil_sen_blended"
 
     # Bound drift horizon by remaining scheduled running time at the last report.
     # For negative drift (recovery), also cap total recovery and decay during feed silence.
@@ -516,8 +878,9 @@ def estimate_train_state(
     else:
         mu = float(last.delay_min) + g * base_run_left
 
-    # Separate inherent running uncertainty (fixed at L) from capped additive staleness uncertainty.
-    sigma_model = sqrt(p["s0"] ** 2 + (p["a"] * base_run_left) ** 2)
+    # Separate inherent running uncertainty (fixed at L) from capped additive staleness uncertainty
+    # and contradiction/oscillation spread.
+    sigma_model = sqrt(p["s0"] ** 2 + (p["a"] * base_run_left) ** 2 + sigma_conflict ** 2)
     stale_uncertainty_capped = stale > MAX_STALE_SIGMA_HORIZON_MIN
     effective_stale = min(stale, MAX_STALE_SIGMA_HORIZON_MIN)
     sigma_stale = p["b"] * effective_stale
@@ -548,6 +911,20 @@ def estimate_train_state(
         clock_skew_detected=clock_skew,
         out_of_order_detected=out_of_order,
         recovery_decayed=recovery_decayed,
+        contradictory_reports_detected=contradictory,
+        oscillating_reports_detected=oscillating,
+        duplicate_conflict_detected=dup_conflict,
+        status_conflict_detected=status_conflict,
+        implausible_jump_detected=implausible_jump,
+        sigma_conflict=sigma_conflict,
+        sigma_conflict_numeric=sigma_conflict_numeric,
+        sigma_conflict_status=sigma_conflict_status,
+        source=last.source,
+        kind=last.kind,
+        trend_points_used=trend_points_used,
+        trend_method=trend_method,
+        fog_param_source=fog_param_source,
+        visibility_m_used=vis_used,
         terminated_at=last.terminated_at,
         terminated_before_transfer=False if last.status == TrainStatus.SHORT_TERMINATED.value else None,
         last_report_t=float(last.t_min),
@@ -603,20 +980,19 @@ def p_miss(
     sigma_feeder: float,
     mu_conn: Optional[float] = None,
     sigma_conn: float = 0.0,
+    rho: Optional[float] = None,
 ) -> float:
     """Compute the uncalibrated Gaussian tail risk score for a connection.
 
-    Note:
-      - This is an uncalibrated heuristic score, NOT an empirically calibrated probability.
-      - When `mu_conn is None`, the score is evaluated conditionally against `trip.hold_min`
-        (scheduled departure baseline). Callers must not interpret that as confirmed zero
-        delay; use `assess_connection` for full missing-data and uncertainty tracking.
-      - To avoid shifting the score toward 0.5 solely from feed staleness, pass
-        `sigma_model` (excluding staleness) rather than staleness-inflated `sigma`.
+    Uses `Var(D1 - D2) = max(0, sigma1^2 + sigma2^2 - 2*rho*sigma1*sigma2)` where `rho`
+    defaults to `0.0` (unverified independence) when `None`. Never assumes positive
+    correlation without caller-supplied evidence.
     """
+    rho_val = _validate_rho(rho)
+    rho_used = 0.0 if rho_val is None else rho_val
     m_sd = trip.mct_sd_frac * trip.mct_min
     conn_delay = trip.hold_min if mu_conn is None else mu_conn
-    total_sd = sqrt(sigma_feeder ** 2 + sigma_conn ** 2 + m_sd ** 2)
+    total_sd = _diff_sd(sigma_feeder, sigma_conn, rho_used, m_sd)
     shortfall = (mu_feeder - conn_delay) + trip.mct_min - trip.gap_min
     return _normal_tail(shortfall, total_sd)
 
@@ -724,17 +1100,35 @@ def assess_connection(
     dest_stn: Optional[str] = None,
     leg1_out_of_order: bool = False,
     leg2_out_of_order: bool = False,
+    fog_leg2: Optional[str] = None,
+    visibility_m: Optional[float] = None,
+    visibility_m_leg2: Optional[float] = None,
+    rho: Optional[float] = None,
 ) -> RiskAssessment:
     """Evaluate two-train connection risk with explicit operational status and uncertainty.
 
     Conservative policy: `SAFE` and recovery require fresh, confirmed `RUNNING` status
     with valid numeric delays on **both** trains. When leg 2 is missing or unknown,
     low-score trips are returned as `UNKNOWN` (not `SAFE`) and recovery is blocked.
+    Correlation `rho` defaults to `0.0` (unverified independence) when `None`; positive
+    correlation is never assumed without caller-supplied evidence.
     """
     if now_min is None or isinstance(now_min, bool) or not isfinite(float(now_min)):
         raise ValueError("now_min must be a finite number")
+    rho_validated = _validate_rho(rho)
+    rho_used = 0.0 if rho_validated is None else rho_validated
+    rho_source = "caller_supplied" if rho_validated is not None else "default_independent_unverified"
     stn = transfer_stn or trip.transfer_stn
     dest = dest_stn or trip.dest_stn
+    fog2 = fog if fog_leg2 is None else fog_leg2
+    # Inherit feeder visibility only when caller omitted both leg-2 weather inputs (legacy calls).
+    # When fog_leg2 is supplied explicitly with visibility_m_leg2=None (e.g. leg-2 live weather
+    # unavailable), keep vis2=None so leg 2 uses its own fallback preset instead of feeder fog.
+    vis2 = visibility_m_leg2 if (visibility_m_leg2 is not None or fog_leg2 is not None) else visibility_m
+    # Validate visibility inputs even when a leg has empty reports.
+    if visibility_m is not None:
+        interpolate_fog_params(visibility_m, fallback_fog=fog)
+    p_fog_leg2, _ = interpolate_fog_params(vis2, fallback_fog=fog2)
     leg1 = estimate_train_state(
         now_min,
         leg1_reports,
@@ -743,15 +1137,17 @@ def assess_connection(
         transfer_stn=stn,
         leg="leg1",
         out_of_order=leg1_out_of_order,
+        visibility_m=visibility_m,
     )
     leg2 = estimate_train_state(
         now_min,
         leg2_reports,
-        fog=fog,
+        fog=fog2,
         stale_threshold_min=stale_threshold_min,
         dest_stn=dest,
         leg="leg2",
         out_of_order=leg2_out_of_order,
+        visibility_m=vis2,
     )
 
     # Combined staleness: a fresh first-train update must never conceal a stale second train.
@@ -785,7 +1181,16 @@ def assess_connection(
         or leg2.data_status == DataStatus.UNKNOWN_STATUS.value
     )
     any_clock_skew = leg1.clock_skew_detected or leg2.clock_skew_detected
-    both_verified = leg1_confirmed and leg2_confirmed and not status_unknown and not any_clock_skew
+    any_contradictory = leg1.contradictory_reports_detected or leg2.contradictory_reports_detected
+    any_oscillating = leg1.oscillating_reports_detected or leg2.oscillating_reports_detected
+    both_verified = (
+        leg1_confirmed
+        and leg2_confirmed
+        and not status_unknown
+        and not any_clock_skew
+        and not any_contradictory
+        and not any_oscillating
+    )
     fresh_for_recovery = has_new_valid_report and both_verified
 
     eta_left = leg1.run_left_min if leg1.run_left_min is not None else 0.0
@@ -820,6 +1225,16 @@ def assess_connection(
             reasons.append("leg1_out_of_order_reports")
         if leg2.out_of_order_detected:
             reasons.append("leg2_out_of_order_reports")
+        if leg1.duplicate_conflict_detected:
+            reasons.append("leg1_contradictory_duplicate_reports")
+            if leg1.status_conflict_detected:
+                reasons.append("leg1_status_conflict_reports")
+            reasons.append("leg1_contradictory_reports")
+        if leg2.duplicate_conflict_detected:
+            reasons.append("leg2_contradictory_duplicate_reports")
+            if leg2.status_conflict_detected:
+                reasons.append("leg2_status_conflict_reports")
+            reasons.append("leg2_contradictory_reports")
         return RiskAssessment(
             state="DISRUPTED",
             risk_score=None,
@@ -863,6 +1278,16 @@ def assess_connection(
             reasons.append(f"{prefix}_clock_skew")
         if est.out_of_order_detected:
             reasons.append(f"{prefix}_out_of_order_reports")
+        if est.duplicate_conflict_detected:
+            reasons.append(f"{prefix}_contradictory_duplicate_reports")
+        if est.status_conflict_detected:
+            reasons.append(f"{prefix}_status_conflict_reports")
+        if est.implausible_jump_detected:
+            reasons.append(f"{prefix}_implausible_delay_jump")
+        if est.contradictory_reports_detected:
+            reasons.append(f"{prefix}_contradictory_reports")
+        if est.oscillating_reports_detected:
+            reasons.append(f"{prefix}_oscillating_reports")
         if est.recovery_decayed:
             reasons.append(f"{prefix}_recovery_decayed_by_staleness")
 
@@ -901,12 +1326,11 @@ def assess_connection(
     conn_mu = trip.hold_min if conditional_on_leg2 else leg2.mu
     shortfall = (leg1.mu - conn_mu) + trip.mct_min - trip.gap_min
 
-    p_fog = FOG_PRESETS.get(fog, FOG_PRESETS["dense"])
     if conditional_on_leg2:
-        # Fallback uncertainty using only known fog preset + leg1 horizon (no invented history).
+        # Fallback uncertainty using only leg-2 fog params + leg1 horizon (no invented history).
         l1_horizon = leg1.base_run_left_min if leg1.base_run_left_min is not None else 0.0
         fallback_conn_sd = sqrt(
-            p_fog["s0"] ** 2 + (p_fog["a"] * (l1_horizon + max(0.0, float(trip.gap_min)))) ** 2
+            p_fog_leg2["s0"] ** 2 + (p_fog_leg2["a"] * (l1_horizon + max(0.0, float(trip.gap_min)))) ** 2
         )
         # Apply fallback when shortfall < 0 so missing leg 2 is never more optimistic than
         # confirmed on-time leg 2; keep 0.0 when shortfall >= 0 to avoid pulling high risk down.
@@ -917,17 +1341,37 @@ def assess_connection(
         conn_sigma_model_used = 0.0 if leg2.sigma_model is None else leg2.sigma_model
         conn_sigma_range = 0.0 if leg2.sigma_stale is None else leg2.sigma_stale
 
-    base_sd = sqrt(leg1.sigma_model ** 2 + conn_sigma_model_used ** 2 + m_sd ** 2)
-    stale_sd = sqrt(leg1.sigma_stale ** 2 + conn_sigma_range ** 2)
+    leg1_sd_clean = sqrt(max(0.0, leg1.sigma_model ** 2 - leg1.sigma_conflict ** 2))
+    leg2_sd_clean = (
+        0.0
+        if (conditional_on_leg2 or leg2.sigma_model is None)
+        else sqrt(max(0.0, leg2.sigma_model ** 2 - leg2.sigma_conflict ** 2))
+    )
+    # Do not apply correlation to missing-leg-2 fallback uncertainty (conservative) or to
+    # independent feed-conflict spreads (conflicting reports on two legs do not cancel out).
+    rho_eff = 0.0 if conditional_on_leg2 else rho_used
+    conflict_var = leg1.sigma_conflict ** 2 + (0.0 if conditional_on_leg2 else leg2.sigma_conflict ** 2)
+    leg2_sd_clean_used = conn_sigma_model_used if conditional_on_leg2 else leg2_sd_clean
+    base_sd_clean = _diff_sd(leg1_sd_clean, leg2_sd_clean_used, rho_eff, m_sd)
+    base_sd_wide = sqrt(base_sd_clean ** 2 + conflict_var)
+    # Use wider sigma (including sigma_conflict) when shortfall < 0 so contradictions
+    # never understate risk, and clean sigma when shortfall >= 0 so widening cannot pull
+    # an already high-risk score artificially down toward 0.5.
+    base_sd = base_sd_wide if shortfall < 0.0 else base_sd_clean
+    if conditional_on_leg2:
+        range_base_sd = sqrt(leg1.sigma_model ** 2 + fallback_conn_sd ** 2 + m_sd ** 2)
+    else:
+        range_base_sd = base_sd_wide
+    stale_sd = sqrt(leg1.sigma_stale ** 2 + conn_sigma_range ** 2 + conflict_var)
 
     score = _normal_tail(shortfall, base_sd)
     if stale_sd == 0.0:
         score_range: Tuple[float, float] = (score, score)
     else:
-        score_range = (
-            _normal_tail(shortfall - stale_sd, base_sd),
-            _normal_tail(shortfall + stale_sd, base_sd),
-        )
+        lo = _normal_tail(shortfall - stale_sd, range_base_sd)
+        hi = _normal_tail(shortfall + stale_sd, range_base_sd)
+        # Preserve score containment continuously when base_sd < range_base_sd (shortfall > 0).
+        score_range = (min(lo, score), max(hi, score))
 
     state = next_state(
         prev_state,
@@ -945,6 +1389,8 @@ def assess_connection(
         or leg1.stale_exceeds_run_left
         or leg2.stale_exceeds_run_left
         or any_clock_skew
+        or any_contradictory
+        or any_oscillating
     )
     if high_uncertainty:
         uncertainty_level = UncertaintyLevel.HIGH.value
@@ -981,6 +1427,8 @@ def assess_connection(
         shortfall_min=shortfall,
         conn_sigma_model_used=conn_sigma_model_used,
         mct_sd=m_sd,
+        rho_used=rho_eff,
+        rho_source="ignored_conditional_leg2" if (rho_validated is not None and conditional_on_leg2) else rho_source,
     )
 
 
@@ -1030,18 +1478,18 @@ def should_alert(
     ):
         return True, f"disruption cleared - now {new_state}"
 
-    # R5: suppress first speculative alert > 3 h out unless CRITICAL (>= 0.80)
-    if (
+    # R5: suppress first speculative WATCH/AT_RISK escalation > 3 h out unless CRITICAL (>= 0.80).
+    # Evaluated as a gate on R1/R4 so it does NOT suppress R7 (UNKNOWN operational status advisory).
+    too_early_speculative = (
         p is not None
         and eta_left_min > horizon
         and p < ENTER["CRITICAL"]
         and new_state in ("WATCH", "AT_RISK")
         and alerted_state in ("SAFE", "UNKNOWN")
-    ):
-        return False, "too early to alert"
+    )
 
     # R1: immediate escalation (never blocked by cooldown)
-    if new_rank > alerted_rank and new_state in ("WATCH", "AT_RISK", "CRITICAL"):
+    if not too_early_speculative and new_rank > alerted_rank and new_state in ("WATCH", "AT_RISK", "CRITICAL"):
         return True, f"escalated to {new_state}"
 
     # R3: material *increase* in risk while at or above the alerted high-risk state.
@@ -1056,26 +1504,40 @@ def should_alert(
         if (p - last_alert_p) >= delta and (now_min - last_alert_t) >= cooldown:
             return True, "risk increased materially"
 
-    # R7: advisory when either train's operational status is explicitly UNKNOWN (max once per 60 min)
-    if status_unknown and since_last >= 60.0:
+    # R7: advisory when either train's operational status is explicitly UNKNOWN.
+    # Never suppressed by R5 horizon gate. Fires immediately if previously alerted SAFE
+    # (so a new UNKNOWN status is not hidden behind a recent all-clear); otherwise throttled to 60 min.
+    if status_unknown and (alerted_state == "SAFE" or since_last >= 60.0):
         return True, "train operational status unknown - verify live"
 
     # R4: stale-data / running-blind warning (accounts for combined two-train staleness)
-    if new_state in ("WATCH", "AT_RISK", "CRITICAL") and stale_min is not None and stale_min >= stale_threshold_min:
+    if (
+        not too_early_speculative
+        and new_state in ("WATCH", "AT_RISK", "CRITICAL")
+        and stale_min is not None
+        and stale_min >= stale_threshold_min
+    ):
         if since_last >= 60.0:
             return True, "feed silent - running blind"
 
-    # R6: meaningful all-clear after prior warning (requires fresh, verified two-train evidence)
-    if (
-        alerted_state in ("WATCH", "AT_RISK", "CRITICAL", "DISRUPTED")
-        and new_state == "SAFE"
+    if too_early_speculative:
+        return False, "too early to alert"
+
+    # R6: meaningful all-clear after prior warning (requires fresh, verified two-train evidence).
+    # Also sends a one-time resolution alert when a previously notified UNKNOWN advisory
+    # (alerted_state == "UNKNOWN" and last_alert_t is not None) resolves to SAFE.
+    safe_verified = (
+        new_state == "SAFE"
         and fresh
         and not status_unknown
         and not conditional_on_leg2_schedule
         and p is not None
         and stale_min is not None
         and stale_min < stale_threshold_min
-    ):
+    )
+    if safe_verified and alerted_state in ("WATCH", "AT_RISK", "CRITICAL", "DISRUPTED"):
         return True, "all clear"
+    if safe_verified and alerted_state == "UNKNOWN" and last_alert_t is not None:
+        return True, "status verified - all clear"
 
     return False, ""
