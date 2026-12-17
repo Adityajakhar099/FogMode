@@ -66,7 +66,7 @@ export default function App() {
   const [boardingStn, setBoardingStn] = useState("");
   const [interchangeStn, setInterchangeStn] = useState("");
 
-  const [train2No, setTrain2No] = useState("12394");
+  const [train2No, setTrain2No] = useState("12310");
   const [train2Data, setTrain2Data] = useState(null);
   const [loadingT2, setLoadingT2] = useState(false);
   const [destStn, setDestStn] = useState("");
