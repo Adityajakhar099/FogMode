@@ -966,7 +966,7 @@ export default function App() {
                   <div className="kv">
                     <div className="k">Connecting Train Delay</div>
                     <div className="v" style={{ fontSize: "0.86rem" }}>
-                      {formatConnectingDelay(trip)}
+                      {formatConnectingDelay(trip).text}
                     </div>
                   </div>
                   <div className="kv">
