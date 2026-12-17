@@ -30,7 +30,8 @@ Resources:
         ThrottlingRateLimit: 10
       CorsConfiguration:
         AllowOrigins:
-          - "*"
+          - https://main.d360c8gxcgo7y0.amplifyapp.com
+          - http://localhost:5173
         AllowMethods:
           - GET
           - POST
@@ -232,6 +233,55 @@ Resources:
     Properties:
       LogGroupName: !Sub '/aws/lambda/${TripApiFunction}'
       RetentionInDays: 7
+
+  FogModeDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: FogMode-Dashboard
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda Invocations & Errors (Evaluator + TripApi)",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${EvaluatorFunction}"],
+                  [".", "Errors", ".", "."],
+                  [".", "Invocations", ".", "${TripApiFunction}"],
+                  [".", "Errors", ".", "."]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Evaluator Duration (ms) & SNS Alerts Published",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "metrics": [
+                  ["AWS/Lambda", "Duration", "FunctionName", "${EvaluatorFunction}", { "stat": "Average" }],
+                  ["AWS/SNS", "NumberOfMessagesPublished", "TopicName", "${AlertTopic.TopicName}", { "stat": "Sum", "yAxis": "right" }]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 6, "width": 24, "height": 6,
+              "properties": {
+                "title": "DynamoDB Activity (FogTrips & FogSnapshots)",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${TripsTable}"],
+                  [".", "ConsumedWriteCapacityUnits", ".", "."],
+                  [".", "ConsumedWriteCapacityUnits", ".", "${SnapshotsTable}"]
+                ]
+              }
+            }
+          ]
+        }
 
 Outputs:
   ApiUrl:
