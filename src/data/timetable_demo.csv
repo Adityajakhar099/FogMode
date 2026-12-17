@@ -1,0 +1,16 @@
+station,depMin,train,name,destination
+CNB,855,12302,Howrah Rajdhani Express (Demo),PRYJ
+CNB,885,12418,Prayagraj Express (Demo),PRYJ
+CNB,910,12802,Purushottam Express (Demo),PRYJ
+CNB,945,12560,Shiv Ganga Express (Demo),BSB
+CNB,995,12314,Sealdah Rajdhani (Demo),PRYJ
+CNB,1030,12428,Rewa Express (Demo),PRYJ
+CNB,1085,14164,Sangam Express (Demo),PRYJ
+CNB,1140,12310,Rajendra Nagar Tejas (Demo),PNBE
+CNB,1215,12452,Shram Shakti Link (Demo),LKO
+LKO,870,12230,Lucknow Mail Link (Demo),BSB
+LKO,930,15018,Kashi Express (Demo),BSB
+LKO,1020,14204,Varanasi Intercity (Demo),BSB
+PRYJ,900,12394,Sampoorna Kranti (Demo),PNBE
+PRYJ,975,12506,North East Express (Demo),PNBE
+PRYJ,1060,12398,Mahabodhi Express (Demo),PNBE

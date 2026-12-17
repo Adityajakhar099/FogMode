@@ -1,0 +1,18 @@
+{
+  "name": "future_fog",
+  "title": "Future Fog Deterioration",
+  "description": "Feeder starts near on-time, but dense fog ahead increases drift and uncertainty early enough to warn before the delay spikes.",
+  "fog": "dense",
+  "gapMin": 40,
+  "mctMin": 20,
+  "reports": [
+    { "t": 30,  "delay": 3,  "runLeft": 210 },
+    { "t": 60,  "delay": 7,  "runLeft": 180 },
+    { "t": 90,  "delay": 12, "runLeft": 150 },
+    { "t": 120, "delay": 19, "runLeft": 120 },
+    { "t": 150, "delay": 27, "runLeft": 90 },
+    { "t": 180, "delay": 34, "runLeft": 60 },
+    { "t": 210, "delay": 39, "runLeft": 30 }
+  ],
+  "leg2Reports": []
+}

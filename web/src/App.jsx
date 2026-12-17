@@ -1,0 +1,734 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Bell,
+  CloudFog,
+  FastForward,
+  MessageSquare,
+  Pause,
+  Play,
+  PlusCircle,
+  Radio,
+  RefreshCw,
+  ShieldCheck,
+  Train,
+  WifiOff
+} from "lucide-react";
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis
+} from "recharts";
+import { api } from "./api";
+
+const CACHE_KEY = "fogmode_last_trip_v1";
+
+function fmtClock(simMin) {
+  const m = Number(simMin || 0);
+  const total = 10 * 60 + m; // demo origin 10:00
+  const hh = Math.floor(total / 60) % 24;
+  const mm = Math.round(total % 60);
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+export default function App() {
+  const [apiOk, setApiOk] = useState(null);
+  const [scenarios, setScenarios] = useState([]);
+  const [stations, setStations] = useState({});
+  const [weather, setWeather] = useState(null);
+
+  const [form, setForm] = useState({
+    leg1Train: "12424",
+    schedArr: "14:00",
+    transferStn: "CNB",
+    leg2Train: "12418",
+    schedDep: "14:45",
+    destStn: "PRYJ",
+    profile: "normal",
+    fog: "dense",
+    scenario: "fog_patch",
+    email: "",
+    useLiveWeather: false
+  });
+
+  const [tripId, setTripId] = useState(null);
+  const [subStatus, setSubStatus] = useState(null);
+  const [data, setData] = useState(null);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [ticking, setTicking] = useState(false);
+  const [autoPlay, setAutoPlay] = useState(false);
+  const [error, setError] = useState("");
+
+  const [question, setQuestion] = useState("");
+  const [explanation, setExplanation] = useState(null);
+  const [explaining, setExplaining] = useState(false);
+
+  const autoRef = useRef(null);
+
+  // Initial metadata load
+  useEffect(() => {
+    api
+      .health()
+      .then(() => setApiOk(true))
+      .catch(() => setApiOk(false));
+
+    api
+      .scenarios()
+      .then((res) => {
+        setScenarios(res.scenarios || []);
+        setStations(res.stations || {});
+      })
+      .catch(() => {});
+
+    // Restore cached trip if available
+    try {
+      const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+      if (cached?.trip?.tripId && cached.trip.status === "ACTIVE") {
+        setTripId(cached.trip.tripId);
+        setData(cached);
+      }
+    } catch {}
+  }, []);
+
+  // Fetch live Open-Meteo corridor weather for selected interchange
+  const activeStn = data?.trip?.transferStn || form.transferStn;
+  useEffect(() => {
+    if (!activeStn) return;
+    api
+      .weather(activeStn)
+      .then(setWeather)
+      .catch(() => setWeather(null));
+  }, [activeStn]);
+
+  // Poll active trip every 15 seconds
+  const refreshTrip = async (id = tripId) => {
+    if (!id) return;
+    try {
+      const res = await api.getTrip(id);
+      setData(res);
+      setOfflineMode(false);
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ ...res, cachedAt: new Date().toISOString() }));
+      if (res.trip?.status === "ENDED") {
+        setAutoPlay(false);
+      }
+    } catch (err) {
+      setOfflineMode(true);
+    }
+  };
+
+  useEffect(() => {
+    if (!tripId) return;
+    refreshTrip(tripId);
+    const handle = setInterval(() => refreshTrip(tripId), 15000);
+    return () => clearInterval(handle);
+  }, [tripId]);
+
+  // Auto-play fast-forward for live demo
+  useEffect(() => {
+    if (!autoPlay || !tripId) {
+      clearInterval(autoRef.current);
+      return;
+    }
+    autoRef.current = setInterval(async () => {
+      try {
+        const res = await api.tickTrip(tripId);
+        await refreshTrip(tripId);
+        if (res.stopped || (res.nowMin && res.nowMin >= 240)) {
+          setAutoPlay(false);
+        }
+      } catch {
+        setAutoPlay(false);
+      }
+    }, 1400);
+    return () => clearInterval(autoRef.current);
+  }, [autoPlay, tripId]);
+
+  const handleCreate = async (e) => {
+    e.preventDefault();
+    setError("");
+    setLoading(true);
+    setExplanation(null);
+    setAutoPlay(false);
+    try {
+      const res = await api.createTrip({
+        email: form.email.trim(),
+        leg1: {
+          train: form.leg1Train,
+          date: new Date().toISOString().slice(0, 10),
+          schedArr: form.schedArr
+        },
+        leg2: {
+          train: form.leg2Train,
+          schedDep: form.schedDep
+        },
+        transferStn: form.transferStn,
+        destStn: form.destStn,
+        profile: form.profile,
+        fog: form.fog,
+        provider: "sim",
+        scenario: form.scenario,
+        useLiveWeather: form.useLiveWeather
+      });
+      setTripId(res.tripId);
+      setSubStatus(res.subscriptionStatus);
+      await refreshTrip(res.tripId);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleTick = async () => {
+    if (!tripId || ticking) return;
+    setTicking(true);
+    setError("");
+    try {
+      await api.tickTrip(tripId);
+      await refreshTrip(tripId);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setTicking(false);
+    }
+  };
+
+  const handlePatch = async (patch) => {
+    if (!tripId) return;
+    try {
+      await api.patchTrip(tripId, patch);
+      await refreshTrip(tripId);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const handleStopTrip = async () => {
+    setAutoPlay(false);
+    if (tripId) {
+      try {
+        await api.deleteTrip(tripId);
+      } catch {}
+    }
+    localStorage.removeItem(CACHE_KEY);
+    setTripId(null);
+    setData(null);
+    setExplanation(null);
+    setSubStatus(null);
+  };
+
+  const handleExplain = async (qText) => {
+    if (!tripId) return;
+    const q = qText !== undefined ? qText : question;
+    setExplaining(true);
+    try {
+      const res = await api.explainTrip(tripId, q);
+      setExplanation(res);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExplaining(false);
+    }
+  };
+
+  const trip = data?.trip;
+  const snapshots = data?.snapshots || [];
+  const alerts = data?.alerts || [];
+  const options = data?.options || [];
+
+  const chartData = snapshots.map((s) => ({
+    time: fmtClock(s.nowMin),
+    pct: Math.round(Number(s.p || 0) * 100),
+    delay: Number(s.delayMin || 0),
+    state: s.state,
+    alert: s.alert
+  }));
+
+  const selectedScenarioObj = scenarios.find((s) => s.name === form.scenario);
+
+  return (
+    <div>
+      <header className="topbar">
+        <div className="brand">
+          <CloudFog size={28} color="#FF9900" />
+          <div>
+            <h1>Fog Mode</h1>
+            <span>Intelligent Railway Connection Protection · AWS Serverless</span>
+          </div>
+        </div>
+        <div className="topbar-right">
+          {apiOk === true && <span className="pill ok">AWS ap-south-1 Live</span>}
+          {apiOk === false && <span className="pill offline">API Unreachable</span>}
+          {offlineMode && (
+            <span className="pill offline">
+              <WifiOff size={13} /> Cached Offline View
+            </span>
+          )}
+          {trip && (
+            <button className="btn btn-outline btn-sm" onClick={handleStopTrip}>
+              <PlusCircle size={14} /> New Journey
+            </button>
+          )}
+        </div>
+      </header>
+
+      <main className="container">
+        {error && <div className="error-box">{error}</div>}
+
+        {!trip ? (
+          <div className="grid-2">
+            <section className="card">
+              <h2>
+                <Train size={18} color="#0B57D0" /> Plan Your Two-Train Journey
+              </h2>
+              <form onSubmit={handleCreate}>
+                <div className="form-grid">
+                  <label>
+                    Leg 1 Train No.
+                    <input
+                      value={form.leg1Train}
+                      onChange={(e) => setForm({ ...form, leg1Train: e.target.value })}
+                      required
+                    />
+                  </label>
+                  <label>
+                    Leg 1 Sched. Arrival
+                    <input
+                      type="time"
+                      value={form.schedArr}
+                      onChange={(e) => setForm({ ...form, schedArr: e.target.value })}
+                      required
+                    />
+                  </label>
+                  <label>
+                    Interchange Station
+                    <select
+                      value={form.transferStn}
+                      onChange={(e) => setForm({ ...form, transferStn: e.target.value })}
+                    >
+                      {Object.keys(stations).length > 0 ? (
+                        Object.entries(stations).map(([code, st]) => (
+                          <option key={code} value={code}>
+                            {code} — {st.name} (MCT {st.mctMin}m)
+                          </option>
+                        ))
+                      ) : (
+                        <option value="CNB">CNB — Kanpur Central</option>
+                      )}
+                    </select>
+                  </label>
+                  <label>
+                    Leg 2 Train No.
+                    <input
+                      value={form.leg2Train}
+                      onChange={(e) => setForm({ ...form, leg2Train: e.target.value })}
+                      required
+                    />
+                  </label>
+                  <label>
+                    Leg 2 Sched. Departure
+                    <input
+                      type="time"
+                      value={form.schedDep}
+                      onChange={(e) => setForm({ ...form, schedDep: e.target.value })}
+                      required
+                    />
+                  </label>
+                  <label>
+                    Platform-Change Pace
+                    <select
+                      value={form.profile}
+                      onChange={(e) => setForm({ ...form, profile: e.target.value })}
+                    >
+                      <option value="easy">Easy (0.75x — light bag)</option>
+                      <option value="normal">Normal (1.0x — standard)</option>
+                      <option value="slow">Slow (1.5x — luggage / elders / wheelchair)</option>
+                    </select>
+                  </label>
+                  <label>
+                    Fog Condition
+                    <select value={form.fog} onChange={(e) => setForm({ ...form, fog: e.target.value })}>
+                      <option value="clear">Clear (&gt;1000m)</option>
+                      <option value="light">Light Fog (500–1000m)</option>
+                      <option value="moderate">Moderate Fog (200–500m)</option>
+                      <option value="dense">Dense Fog (&lt;200m)</option>
+                    </select>
+                  </label>
+                  <label>
+                    Demo Scenario
+                    <select
+                      value={form.scenario}
+                      onChange={(e) => setForm({ ...form, scenario: e.target.value })}
+                    >
+                      {scenarios.length > 0 ? (
+                        scenarios.map((sc) => (
+                          <option key={sc.name} value={sc.name}>
+                            {sc.title}
+                          </option>
+                        ))
+                      ) : (
+                        <option value="fog_patch">Fog Patch (Silent Feed)</option>
+                      )}
+                    </select>
+                  </label>
+                  <label style={{ gridColumn: "1 / -1" }}>
+                    Alert Email (AWS SNS — optional)
+                    <input
+                      type="email"
+                      placeholder="you@example.com (receives live AT_RISK / CRITICAL alerts)"
+                      value={form.email}
+                      onChange={(e) => setForm({ ...form, email: e.target.value })}
+                    />
+                  </label>
+                </div>
+
+                {selectedScenarioObj && (
+                  <p className="muted" style={{ marginTop: 10 }}>
+                    <strong>Scenario:</strong> {selectedScenarioObj.description}
+                  </p>
+                )}
+
+                <label
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                    marginTop: 10,
+                    cursor: "pointer"
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={form.useLiveWeather}
+                    onChange={(e) => setForm({ ...form, useLiveWeather: e.target.checked })}
+                  />
+                  Use live Open-Meteo corridor visibility to auto-classify fog
+                </label>
+
+                <div style={{ marginTop: 14, display: "flex", gap: 10, flexWrap: "wrap" }}>
+                  <button type="submit" className="btn btn-primary" disabled={loading}>
+                    <ShieldCheck size={17} /> {loading ? "Starting Protection..." : "Start Watching Connection"}
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section className="card">
+              <h2>
+                <CloudFog size={18} color="#FF9900" /> Live Corridor Visibility ({activeStn})
+              </h2>
+              {weather?.segments?.length ? (
+                <>
+                  <p className="muted" style={{ marginTop: 0 }}>
+                    Live forecast from <strong>Open-Meteo</strong> ({weather.kind}) · Worst ahead:{" "}
+                    <strong>{Math.round(weather.minVisibilityM)} m</strong> ({weather.fogCategory})
+                  </p>
+                  <div className="weather-grid">
+                    {weather.segments.map((seg) => (
+                      <div key={seg.station} className="weather-seg">
+                        <div style={{ fontWeight: 700, color: "#0B1F3A" }}>
+                          {seg.station} · {seg.name}
+                        </div>
+                        <div className="muted">
+                          Min vis: <strong>{Math.round(seg.minVisibilityM)} m</strong> ({seg.fogCategory})
+                        </div>
+                        <div className="muted">
+                          {seg.tempC}°C · Humidity {seg.humidityPct}%
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="muted">Fetching live Open-Meteo corridor visibility...</p>
+              )}
+
+              <div className="disclaimer">
+                Fog Mode combines probabilistic delay drift, staleness-growing uncertainty, independent leg-2
+                monitoring, and AWS EventBridge + SNS proactive alerts.
+              </div>
+            </section>
+          </div>
+        ) : (
+          <>
+            {subStatus === "pending_confirmation" && (
+              <div className="demo-bar" style={{ background: "#eef5ff", borderColor: "#b6d2fa" }}>
+                <Bell size={16} color="#0B57D0" />
+                <span>
+                  <strong>Confirm your email:</strong> Check your inbox for the AWS SNS confirmation link so
+                  alert emails can be delivered.
+                </span>
+              </div>
+            )}
+
+            {/* Live Risk Banner */}
+            <div className={`risk-banner risk-${trip.state || "SAFE"}`}>
+              <div>
+                <div className="risk-state">
+                  Connection Status · {String(trip.state || "SAFE").replace("_", " ")}
+                </div>
+                <div className="risk-pct">{Math.round(Number(trip.lastP || 0) * 100)}%</div>
+                <div style={{ fontSize: "0.9rem", opacity: 0.95 }}>
+                  probability of missing train {trip.leg2?.train} at {trip.transferStn}
+                </div>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontWeight: 700, fontSize: "1rem" }}>
+                  Train {trip.leg1?.train} → {trip.transferStn} → Train {trip.leg2?.train}
+                </div>
+                <div style={{ fontSize: "0.85rem", opacity: 0.92 }}>
+                  Clock: {fmtClock(trip.simNowMin)} · Scenario: {trip.scenario} · Status: {trip.status}
+                </div>
+                <div style={{ marginTop: 6, display: "flex", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                  <span className="badge">{trip.dataKind || "simulated"}</span>
+                  <span className="badge">{trip.dataSource || "simulator"}</span>
+                  {Number(trip.staleMin || 0) >= 45 && (
+                    <span className="badge danger">
+                      <AlertTriangle size={12} /> Feed silent {Math.round(trip.staleMin)}m
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Interactive Demo Controls */}
+            <div className="demo-bar">
+              <strong style={{ fontSize: "0.82rem", color: "#0B1F3A" }}>Demo Controls:</strong>
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={handleTick}
+                disabled={ticking || trip.status === "ENDED"}
+              >
+                <FastForward size={14} /> {ticking ? "Ticking..." : "Step +10 min"}
+              </button>
+              <button
+                className={`btn btn-sm ${autoPlay ? "btn-danger" : "btn-orange"}`}
+                onClick={() => setAutoPlay((v) => !v)}
+                disabled={trip.status === "ENDED"}
+              >
+                {autoPlay ? <Pause size={14} /> : <Play size={14} />}{" "}
+                {autoPlay ? "Pause Auto-Play" : "Auto-Play Scenario"}
+              </button>
+              <button
+                className={`btn btn-sm ${trip.dropFeed ? "btn-danger" : "btn-outline"}`}
+                onClick={() => handlePatch({ dropFeed: !trip.dropFeed })}
+              >
+                <Radio size={14} /> {trip.dropFeed ? "Feed Dropped (Click to Restore)" : "Simulate Feed Silence"}
+              </button>
+              <select
+                value={trip.fog || "dense"}
+                onChange={(e) => handlePatch({ fog: e.target.value })}
+                style={{ padding: "5px 8px", fontSize: "0.8rem" }}
+              >
+                <option value="clear">Fog: Clear</option>
+                <option value="light">Fog: Light</option>
+                <option value="moderate">Fog: Moderate</option>
+                <option value="dense">Fog: Dense</option>
+              </select>
+              <button className="btn btn-outline btn-sm" onClick={() => refreshTrip(tripId)}>
+                <RefreshCw size={13} /> Refresh
+              </button>
+            </div>
+
+            {/* Key Metrics */}
+            <div className="metrics-row">
+              <div className="metric">
+                <div className="k">Feeder Expected Delay</div>
+                <div className="v">
+                  +{Math.round(Number(trip.mu || 0))}m{" "}
+                  <span className="muted">(±{Math.round(Number(trip.sigma || 0))}m)</span>
+                </div>
+              </div>
+              <div className="metric">
+                <div className="k">Planned Buffer</div>
+                <div className="v">
+                  {Math.round(Number(trip.gapMin || 0) - Number(trip.mctMin || 0))} min
+                </div>
+              </div>
+              <div className="metric">
+                <div className="k">Connecting Train Delay</div>
+                <div className="v">
+                  {Number(trip.muConn || 0) > 0 ? `+${Math.round(Number(trip.muConn))} min` : "On schedule (0m)"}
+                </div>
+              </div>
+              <div className="metric">
+                <div className="k">Data Freshness</div>
+                <div className="v" style={{ color: Number(trip.staleMin || 0) >= 45 ? "#c92a2a" : "#0B1F3A" }}>
+                  {Math.round(Number(trip.staleMin || 0))} min old
+                </div>
+              </div>
+              <div className="metric">
+                <div className="k">Alerts Sent (SNS)</div>
+                <div className="v">{alerts.length}</div>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div>
+                {/* Probability Chart */}
+                <section className="card">
+                  <h2>Missed-Connection Probability Over Time</h2>
+                  <div style={{ width: "100%", height: 250 }}>
+                    <ResponsiveContainer>
+                      <AreaChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#e2e9f4" />
+                        <XAxis dataKey="time" fontSize={12} />
+                        <YAxis domain={[0, 100]} unit="%" fontSize={12} />
+                        <Tooltip formatter={(v) => [`${v}%`, "P(miss)"]} />
+                        <ReferenceLine y={20} stroke="#d9820b" strokeDasharray="4 4" />
+                        <ReferenceLine y={50} stroke="#e05a1f" strokeDasharray="4 4" />
+                        <ReferenceLine y={80} stroke="#c92a2a" strokeDasharray="4 4" />
+                        <Area
+                          type="monotone"
+                          dataKey="pct"
+                          stroke="#0B57D0"
+                          strokeWidth={2.5}
+                          fill="#dbeafe"
+                          fillOpacity={0.7}
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="disclaimer">
+                    Dashed lines mark WATCH (20%), AT RISK (50%), and CRITICAL (80%) hysteresis thresholds.
+                  </div>
+                </section>
+
+                {/* Grounded AI Explainer */}
+                <section className="card">
+                  <h2>
+                    <MessageSquare size={18} color="#0B57D0" /> Focused Journey Explainer
+                  </h2>
+                  <div className="chips">
+                    {[
+                      "Why is my connection risky?",
+                      "How fresh is the data?",
+                      "How much buffer time do I have?",
+                      "What are my next trains?"
+                    ].map((q) => (
+                      <button key={q} className="chip" onClick={() => handleExplain(q)} disabled={explaining}>
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      style={{ flex: 1 }}
+                      placeholder="Ask about your connection risk, freshness, or options..."
+                      value={question}
+                      onChange={(e) => setQuestion(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && handleExplain()}
+                    />
+                    <button className="btn btn-primary btn-sm" onClick={() => handleExplain()} disabled={explaining}>
+                      {explaining ? "..." : "Ask"}
+                    </button>
+                  </div>
+                  {explanation && (
+                    <div className="explain-box">
+                      <div style={{ fontWeight: 600, marginBottom: 6 }}>{explanation.answer}</div>
+                      <ul style={{ margin: "4px 0 6px", paddingLeft: 18, fontSize: "0.82rem", color: "#42546e" }}>
+                        {(explanation.facts || []).map((f, idx) => (
+                          <li key={idx}>{f}</li>
+                        ))}
+                      </ul>
+                      <div className="muted" style={{ fontSize: "0.74rem" }}>
+                        Engine: {explanation.engine} · {explanation.disclaimer}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              </div>
+
+              <div>
+                {/* Next 3 Connecting Services */}
+                <section className="card">
+                  <h2>
+                    <Train size={18} color="#0B57D0" /> Next Catchable Services from {trip.transferStn}
+                  </h2>
+                  {Number(trip.lastP || 0) >= 0.5 && (
+                    <div className="badge danger" style={{ marginBottom: 10 }}>
+                      Original train {trip.leg2?.train} is likely missed — backup options below
+                    </div>
+                  )}
+                  {options.length > 0 ? (
+                    options.map((opt) => (
+                      <div key={opt.train} className="option-item">
+                        <div>
+                          <div style={{ fontWeight: 700, color: "#0B1F3A" }}>
+                            {opt.depLabel} · {opt.train} {opt.name}
+                          </div>
+                          <div className="muted">
+                            Towards {opt.destination} · {opt.kind}
+                          </div>
+                        </div>
+                        <span className="badge">Wait ~{opt.waitMin}m</span>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="muted">No later curated departures found for {trip.transferStn}.</p>
+                  )}
+                  <div className="disclaimer">
+                    Ranked using cautious 80th-percentile arrival ETA + transfer time. Confirm seat availability on
+                    official railway channels.
+                  </div>
+                </section>
+
+                {/* Alert History */}
+                <section className="card">
+                  <h2>
+                    <Bell size={18} color="#FF9900" /> Proactive Alert History
+                  </h2>
+                  {alerts.length > 0 ? (
+                    alerts.map((a, idx) => (
+                      <div key={idx} className="alert-item">
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <strong>
+                            {fmtClock(a.nowMin)} · {String(a.state).replace("_", " ")} ({Math.round(a.p * 100)}%)
+                          </strong>
+                          <span className="badge warn">SNS Sent</span>
+                        </div>
+                        <div className="muted" style={{ marginTop: 2 }}>
+                          Reason: {a.why} · Feed age: {Math.round(a.staleMin || 0)}m
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="muted">
+                      No alerts fired yet. Step forward or Auto-Play the scenario to trigger proactive SNS alerts.
+                    </p>
+                  )}
+                </section>
+
+                {/* Live Weather Strip */}
+                {weather?.segments?.length > 0 && (
+                  <section className="card">
+                    <h2>
+                      <CloudFog size={18} color="#FF9900" /> Live Corridor Weather (Open-Meteo)
+                    </h2>
+                    <div className="weather-grid">
+                      {weather.segments.map((seg) => (
+                        <div key={seg.station} className="weather-seg">
+                          <div style={{ fontWeight: 700 }}>{seg.station}</div>
+                          <div className="muted">Vis: {Math.round(seg.minVisibilityM)} m</div>
+                          <div className="muted">
+                            {seg.tempC}°C · {seg.humidityPct}% RH
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}

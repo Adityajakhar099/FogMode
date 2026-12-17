@@ -1,0 +1,17 @@
+{
+  "name": "critical_risk",
+  "title": "Critical Disruption",
+  "description": "Severe fog delay builds rapidly past 80% missed-connection probability, surfacing next 3 connecting services.",
+  "fog": "dense",
+  "gapMin": 40,
+  "mctMin": 20,
+  "reports": [
+    { "t": 30,  "delay": 15, "runLeft": 210 },
+    { "t": 60,  "delay": 28, "runLeft": 180 },
+    { "t": 90,  "delay": 42, "runLeft": 150 },
+    { "t": 120, "delay": 55, "runLeft": 120 },
+    { "t": 150, "delay": 68, "runLeft": 90 },
+    { "t": 180, "delay": 78, "runLeft": 60 }
+  ],
+  "leg2Reports": []
+}

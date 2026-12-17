@@ -1,0 +1,19 @@
+{
+  "email": "adityajakhar182@gmail.com",
+  "leg1": {
+    "train": "12424",
+    "date": "2026-12-17",
+    "schedArr": "14:00"
+  },
+  "leg2": {
+    "train": "12418",
+    "schedDep": "14:45"
+  },
+  "transferStn": "CNB",
+  "destStn": "PRYJ",
+  "profile": "normal",
+  "fog": "dense",
+  "provider": "sim",
+  "scenario": "fog_patch",
+  "useLiveWeather": false
+}

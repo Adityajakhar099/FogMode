@@ -1,0 +1,249 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Fog Mode - Intelligent Railway Connection Protection System (Serverless AWS Backend)
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Admin email for CloudWatch ops alarms
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - arm64
+    Timeout: 20
+    MemorySize: 256
+    Environment:
+      Variables:
+        TRIPS_TABLE: !Ref TripsTable
+        SNAPSHOTS_TABLE: !Ref SnapshotsTable
+        TIMETABLE_TABLE: !Ref TimetableTable
+        ALERT_TOPIC_ARN: !Ref AlertTopic
+
+Resources:
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - content-type
+
+  TripsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: tripId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: tripId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  SnapshotsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: tripId
+          AttributeType: S
+        - AttributeName: ts
+          AttributeType: N
+      KeySchema:
+        - AttributeName: tripId
+          KeyType: HASH
+        - AttributeName: ts
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  TimetableTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: station
+          AttributeType: S
+        - AttributeName: depKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: station
+          KeyType: HASH
+        - AttributeName: depKey
+          KeyType: RANGE
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+
+  OpsAlarmTopic:
+    Type: AWS::SNS::Topic
+
+  OpsAlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref OpsAlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  SchedulerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: invoke-evaluator-only
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt EvaluatorFunction.Arn
+
+  EvaluatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: evaluator.app.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TripsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SnapshotsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref TimetableTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action: scheduler:DeleteSchedule
+              Resource: !Sub 'arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/fog-*'
+
+  EvaluatorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${EvaluatorFunction}'
+      RetentionInDays: 7
+
+  EvaluatorErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode Evaluator Lambda experienced errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EvaluatorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  TripApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: tripapi.app.handler
+      Environment:
+        Variables:
+          EVALUATOR_ARN: !GetAtt EvaluatorFunction.Arn
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerExecutionRole.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TripsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref SnapshotsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref TimetableTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - scheduler:CreateSchedule
+                - scheduler:DeleteSchedule
+                - scheduler:GetSchedule
+              Resource: !Sub 'arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/fog-*'
+            - Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt SchedulerExecutionRole.Arn
+            - Effect: Allow
+              Action:
+                - sns:Subscribe
+                - sns:ListSubscriptionsByTopic
+                - sns:GetSubscriptionAttributes
+                - sns:SetSubscriptionAttributes
+              Resource: !Ref AlertTopic
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt EvaluatorFunction.Arn
+      Events:
+        Health:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /health, Method: GET }
+        Scenarios:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /scenarios, Method: GET }
+        Weather:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/weather/{station}', Method: GET }
+        CreateTrip:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /trips, Method: POST }
+        GetTrip:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/trips/{id}', Method: GET }
+        PatchTrip:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/trips/{id}', Method: PATCH }
+        DeleteTrip:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/trips/{id}', Method: DELETE }
+        TickTrip:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/trips/{id}/tick', Method: POST }
+        ExplainTrip:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/trips/{id}/explain', Method: POST }
+
+  TripApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${TripApiFunction}'
+      RetentionInDays: 7
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the Fog Mode HTTP API
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  TripsTableName:
+    Value: !Ref TripsTable
+  SnapshotsTableName:
+    Value: !Ref SnapshotsTable
+  TimetableTableName:
+    Value: !Ref TimetableTable
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  OpsAlarmTopicArn:
+    Value: !Ref OpsAlarmTopic

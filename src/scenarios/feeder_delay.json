@@ -1,0 +1,18 @@
+{
+  "name": "feeder_delay",
+  "title": "Feeder Train Delay",
+  "description": "Feeder train steadily accumulates delay in light fog until missed-connection risk crosses AT_RISK.",
+  "fog": "light",
+  "gapMin": 45,
+  "mctMin": 20,
+  "reports": [
+    { "t": 30,  "delay": 4,  "runLeft": 210 },
+    { "t": 60,  "delay": 9,  "runLeft": 180 },
+    { "t": 90,  "delay": 16, "runLeft": 150 },
+    { "t": 120, "delay": 22, "runLeft": 120 },
+    { "t": 150, "delay": 28, "runLeft": 90 },
+    { "t": 180, "delay": 34, "runLeft": 60 },
+    { "t": 210, "delay": 38, "runLeft": 30 }
+  ],
+  "leg2Reports": []
+}

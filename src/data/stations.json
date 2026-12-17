@@ -1,0 +1,14 @@
+{
+  "NDLS": { "name": "New Delhi", "lat": 28.6429, "lon": 77.2191, "mctMin": 25 },
+  "ANVT": { "name": "Anand Vihar Terminal", "lat": 28.6506, "lon": 77.3152, "mctMin": 20 },
+  "GZB":  { "name": "Ghaziabad Junction", "lat": 28.6519, "lon": 77.4274, "mctMin": 15 },
+  "ALJN": { "name": "Aligarh Junction", "lat": 27.8936, "lon": 78.0748, "mctMin": 15 },
+  "TDL":  { "name": "Tundla Junction", "lat": 27.2102, "lon": 78.2345, "mctMin": 15 },
+  "ETW":  { "name": "Etawah Junction", "lat": 26.7856, "lon": 79.0215, "mctMin": 12 },
+  "CNB":  { "name": "Kanpur Central", "lat": 26.4539, "lon": 80.3510, "mctMin": 20 },
+  "LKO":  { "name": "Lucknow Charbagh", "lat": 26.8318, "lon": 80.9191, "mctMin": 20 },
+  "PRYJ": { "name": "Prayagraj Junction", "lat": 25.4448, "lon": 81.8305, "mctMin": 20 },
+  "BSB":  { "name": "Varanasi Junction", "lat": 25.3268, "lon": 82.9866, "mctMin": 20 },
+  "DDU":  { "name": "Pt. DD Upadhyaya Jn", "lat": 25.2804, "lon": 83.1190, "mctMin": 22 },
+  "PNBE": { "name": "Patna Junction", "lat": 25.6030, "lon": 85.1376, "mctMin": 20 }
+}

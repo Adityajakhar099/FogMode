@@ -1,0 +1,18 @@
+{
+  "name": "risk_recovery",
+  "title": "Risk Recovery (All Clear)",
+  "description": "Feeder slows down mid-route triggering WATCH/AT_RISK, then recovers slack on clear track and triggers All Clear.",
+  "fog": "light",
+  "gapMin": 45,
+  "mctMin": 20,
+  "reports": [
+    { "t": 30,  "delay": 6,  "runLeft": 210 },
+    { "t": 60,  "delay": 18, "runLeft": 180 },
+    { "t": 90,  "delay": 26, "runLeft": 150 },
+    { "t": 120, "delay": 20, "runLeft": 120 },
+    { "t": 150, "delay": 12, "runLeft": 90 },
+    { "t": 180, "delay": 7,  "runLeft": 60 },
+    { "t": 210, "delay": 5,  "runLeft": 30 }
+  ],
+  "leg2Reports": []
+}
