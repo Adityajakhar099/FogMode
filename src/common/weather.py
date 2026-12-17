@@ -356,7 +356,9 @@ def get_route_weather(
             continue
         if code in prefetched_seen:
             # Prefetched payload (e.g. partial mock) listed this station without per-segment visibility.
-            if prefetched_top_vis is not None and not prefetched_is_fallback:
+            # Only reuse top-level minVisibilityM when no other station is in the payload, so a
+            # worse feeder station's visibility never leaks into the connecting leg's station.
+            if prefetched_top_vis is not None and not prefetched_is_fallback and len(prefetched_seen) == 1:
                 seg_stub = {
                     "station": code,
                     "minVisibilityM": prefetched_top_vis,

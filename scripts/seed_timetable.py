@@ -27,6 +27,8 @@ def main():
                     "train": row["train"],
                     "name": row["name"],
                     "destination": row["destination"],
+                    "isDemo": True,
+                    "source": "demo-timetable-csv",
                 }
             )
             count += 1

@@ -988,11 +988,14 @@ def p_miss(
     defaults to `0.0` (unverified independence) when `None`. Never assumes positive
     correlation without caller-supplied evidence.
     """
+    for name, val in (("sigma_feeder", sigma_feeder), ("sigma_conn", sigma_conn)):
+        if val is None or isinstance(val, bool) or not isfinite(float(val)) or float(val) < 0.0:
+            raise ValueError(f"{name} must be a finite non-negative number")
     rho_val = _validate_rho(rho)
     rho_used = 0.0 if rho_val is None else rho_val
     m_sd = trip.mct_sd_frac * trip.mct_min
     conn_delay = trip.hold_min if mu_conn is None else mu_conn
-    total_sd = _diff_sd(sigma_feeder, sigma_conn, rho_used, m_sd)
+    total_sd = _diff_sd(float(sigma_feeder), float(sigma_conn), rho_used, m_sd)
     shortfall = (mu_feeder - conn_delay) + trip.mct_min - trip.gap_min
     return _normal_tail(shortfall, total_sd)
 

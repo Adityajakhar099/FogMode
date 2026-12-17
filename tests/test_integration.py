@@ -89,6 +89,11 @@ class FakeDynamoTable:
                 {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Forced conflict"}},
                 "UpdateItem",
             )
+        if ConditionExpression == f"attribute_exists({self.key_name})" and pk not in self.items:
+            raise ClientError(
+                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Does not exist"}},
+                "UpdateItem",
+            )
         if ConditionExpression == "#version = :expected":
             expected = ExpressionAttributeValues[":expected"]
             if cur.get("version") != expected:

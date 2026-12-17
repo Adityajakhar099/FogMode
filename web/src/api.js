@@ -1,5 +1,6 @@
 const DEFAULT_API = "https://9xi29q1tv3.execute-api.ap-south-1.amazonaws.com";
-export const API_URL = (import.meta.env.VITE_API_URL || DEFAULT_API).replace(/\/$/, "");
+const ENV_API = typeof import.meta !== "undefined" && import.meta.env ? import.meta.env.VITE_API_URL : "";
+export const API_URL = (ENV_API || DEFAULT_API).replace(/\/$/, "");
 const DEFAULT_TIMEOUT_MS = 15000;
 
 async function req(path, opts = {}) {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -19,6 +20,7 @@ from common.explainer import explain_trip
 from common.fogmode_risk import (
     ConfidenceLevel,
     DataStatus,
+    FOG_PRESETS,
     PROFILE_MULTIPLIERS,
     TrainStatus,
     UncertaintyLevel,
@@ -41,6 +43,10 @@ EVALUATOR_ARN = os.environ["EVALUATOR_ARN"]
 SCHEDULER_ROLE_ARN = os.environ["SCHEDULER_ROLE_ARN"]
 ALERT_TOPIC_ARN = os.environ["ALERT_TOPIC_ARN"]
 IST = timezone(timedelta(hours=5, minutes=30))
+MAX_SNAPSHOTS = 200
+MAX_SNAPSHOT_PAGES = 10
+_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+_SCENARIO_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _dec(obj: Any) -> Any:
@@ -81,24 +87,52 @@ def _resp(status: int, body: Any) -> Dict[str, Any]:
 
 def _parse_hhmm(val: str) -> int:
     """Accept 'HH:MM' or full ISO datetime string and return minutes after midnight."""
-    if "T" in val:
-        dt = datetime.fromisoformat(val)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError("Time value must be HH:MM")
+    s = val.strip()
+    if "T" in s:
+        dt = datetime.fromisoformat(s)
         return dt.hour * 60 + dt.minute
-    hh, mm = val.split(":")
-    return int(hh) * 60 + int(mm)
+    parts = s.split(":")
+    if len(parts) != 2:
+        raise ValueError("Time value must be HH:MM")
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError("Hour must be 00-23 and minute 00-59")
+    return hh * 60 + mm
 
 
 def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     stations = load_stations()
     trip_id = uuid.uuid4().hex[:10]
 
-    transfer_stn = str(body.get("transferStn", "CNB")).upper()
-    dest_stn = str(body.get("destStn", "PRYJ")).upper()
-    leg1 = body.get("leg1") or {}
-    leg2 = body.get("leg2") or {}
+    transfer_stn = str(body.get("transferStn", "CNB")).strip().upper()
+    dest_stn = str(body.get("destStn", "PRYJ")).strip().upper()
+    if not transfer_stn or not dest_stn:
+        return _resp(400, {"error": "transferStn and destStn must be non-empty station codes."})
+    if transfer_stn == dest_stn:
+        return _resp(400, {"error": "destStn must be different from transferStn."})
 
-    arr_min = _parse_hhmm(str(leg1.get("schedArr", "14:00")))
-    dep_min = _parse_hhmm(str(leg2.get("schedDep", "14:45")))
+    raw_leg1 = body.get("leg1")
+    raw_leg2 = body.get("leg2")
+    if raw_leg1 is not None and not isinstance(raw_leg1, dict):
+        return _resp(400, {"error": "leg1 must be an object."})
+    if raw_leg2 is not None and not isinstance(raw_leg2, dict):
+        return _resp(400, {"error": "leg2 must be an object."})
+    leg1 = raw_leg1 or {}
+    leg2 = raw_leg2 or {}
+
+    leg1_train = str(leg1.get("train", "12424")).strip()
+    leg2_train = str(leg2.get("train", "12418")).strip()
+    if not leg1_train or not leg2_train:
+        return _resp(400, {"error": "leg1.train and leg2.train must be non-empty."})
+
+    try:
+        arr_min = _parse_hhmm(str(leg1.get("schedArr", "14:00")))
+        dep_min = _parse_hhmm(str(leg2.get("schedDep", "14:45")))
+    except (ValueError, TypeError):
+        return _resp(400, {"error": "schedArr and schedDep must be valid HH:MM times (00:00-23:59)."})
+
     raw_gap = dep_min - arr_min
     crosses_midnight = raw_gap <= 0
     gap_min = raw_gap + 1440 if crosses_midnight else raw_gap
@@ -122,15 +156,40 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     else:
         leg2_date_str = (leg1_date_obj + timedelta(days=1)).isoformat() if crosses_midnight else leg1_date_str
 
-    profile = str(body.get("profile", "normal")).lower()
-    mult = PROFILE_MULTIPLIERS.get(profile, 1.0)
+    profile = str(body.get("profile", "normal")).strip().lower()
+    if profile not in PROFILE_MULTIPLIERS:
+        return _resp(400, {"error": f"profile must be one of: {', '.join(sorted(PROFILE_MULTIPLIERS))}."})
+    mult = PROFILE_MULTIPLIERS[profile]
     base_mct = float(stations.get(transfer_stn, {}).get("mctMin", 20))
-    mct_min = round(float(body.get("mctMin", base_mct * mult)), 1)
+    if "mctMin" in body and body["mctMin"] is not None:
+        raw_mct = body["mctMin"]
+        if isinstance(raw_mct, bool):
+            return _resp(400, {"error": "mctMin must be a finite non-negative number."})
+        try:
+            mct_val = float(raw_mct)
+        except (TypeError, ValueError):
+            return _resp(400, {"error": "mctMin must be a finite non-negative number."})
+        if not isfinite(mct_val) or mct_val < 0.0:
+            return _resp(400, {"error": "mctMin must be a finite non-negative number."})
+        mct_min = round(mct_val, 1)
+    else:
+        mct_min = round(base_mct * mult, 1)
 
-    fog = str(body.get("fog", "dense")).lower()
-    provider = str(body.get("provider", "sim")).lower()
-    scenario = str(body.get("scenario", "fog_patch"))
+    fog = str(body.get("fog", "dense")).strip().lower()
+    if fog not in FOG_PRESETS:
+        return _resp(400, {"error": f"fog must be one of: {', '.join(sorted(FOG_PRESETS))}."})
+    provider = str(body.get("provider", "sim")).strip().lower()
+    if provider not in ("sim", "http"):
+        return _resp(400, {"error": "provider must be 'sim' or 'http'."})
+    raw_scenario = body.get("scenario", "fog_patch")
+    if not isinstance(raw_scenario, str) or not _SCENARIO_RE.fullmatch(raw_scenario):
+        return _resp(400, {"error": "scenario must contain only letters, digits, underscores, or hyphens."})
+    scenario = raw_scenario
     email = str(body.get("email", "")).strip()
+    if email and not _EMAIL_RE.fullmatch(email):
+        return _resp(400, {"error": "email must be a valid email address."})
+    if "useLiveWeather" in body and not isinstance(body["useLiveWeather"], bool):
+        return _resp(400, {"error": "useLiveWeather must be a boolean."})
     use_live_weather = bool(body.get("useLiveWeather", False))
     delay_correlation = None
     if "delayCorrelation" in body and body["delayCorrelation"] is not None:
@@ -140,9 +199,9 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
             return _resp(400, {"error": "delayCorrelation must be a finite number in [-1, 1]."})
 
     leg1_item: Dict[str, Any] = {
-        "train": str(leg1.get("train", "12424")),
+        "train": leg1_train,
         "date": leg1_date_str,
-        "schedArr": str(leg1.get("schedArr", "14:00")),
+        "schedArr": str(leg1.get("schedArr", "14:00")).strip(),
     }
     if leg1.get("origin"):
         leg1_item["origin"] = str(leg1["origin"]).strip().upper()
@@ -150,9 +209,9 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
         leg1_item["routeStations"] = [str(s).strip().upper() for s in leg1["routeStations"] if str(s).strip()]
 
     leg2_item: Dict[str, Any] = {
-        "train": str(leg2.get("train", "12418")),
+        "train": leg2_train,
         "date": leg2_date_str,
-        "schedDep": str(leg2.get("schedDep", "14:45")),
+        "schedDep": str(leg2.get("schedDep", "14:45")).strip(),
     }
     if leg2.get("origin"):
         leg2_item["origin"] = str(leg2["origin"]).strip().upper()
@@ -335,16 +394,41 @@ def _lookup_options(t: Dict[str, Any]) -> list:
     return _lookup_recommendations(t).options
 
 
+def _fetch_latest_snapshots(trip_id: str) -> list:
+    """Fetch up to `MAX_SNAPSHOTS` most recent snapshots with pagination, returned chronologically."""
+    snaps: list = []
+    seen_keys: set[str] = set()
+    last_key = None
+    for _ in range(MAX_SNAPSHOT_PAGES):
+        remaining = MAX_SNAPSHOTS - len(snaps)
+        if remaining <= 0:
+            break
+        kwargs: Dict[str, Any] = {
+            "KeyConditionExpression": Key("tripId").eq(trip_id),
+            "ScanIndexForward": False,
+            "Limit": remaining,
+        }
+        if last_key is not None:
+            kwargs["ExclusiveStartKey"] = last_key
+        page = SNAPS.query(**kwargs)
+        snaps.extend(page.get("Items", []))
+        last_key = page.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        key_sig = json.dumps(_clean(last_key), sort_keys=True)
+        if key_sig in seen_keys:
+            break
+        seen_keys.add(key_sig)
+    snaps.reverse()
+    return snaps
+
+
 def _get_trip(trip_id: str) -> Dict[str, Any]:
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t:
         return _resp(404, {"error": "Trip not found"})
 
-    snaps = SNAPS.query(
-        KeyConditionExpression=Key("tripId").eq(trip_id),
-        ScanIndexForward=True,
-        Limit=50,
-    ).get("Items", [])
+    snaps = _fetch_latest_snapshots(trip_id)
 
     rec = _lookup_recommendations(t)
     alerts = [s for s in snaps if s.get("alert")]
@@ -370,29 +454,50 @@ def _explain_trip_route(trip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _patch_trip(trip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    allowed = {
-        k: body[k]
-        for k in ("fog", "dropFeed", "dropFeedLeg2", "useLiveWeather", "scenario")
-        if k in body
-    }
+    allowed: Dict[str, Any] = {}
+    if "fog" in body:
+        if not isinstance(body["fog"], str) or body["fog"].strip().lower() not in FOG_PRESETS:
+            return _resp(400, {"error": f"fog must be one of: {', '.join(sorted(FOG_PRESETS))}."})
+        allowed["fog"] = body["fog"].strip().lower()
+    for bkey in ("dropFeed", "dropFeedLeg2", "useLiveWeather"):
+        if bkey in body:
+            if not isinstance(body[bkey], bool):
+                return _resp(400, {"error": f"{bkey} must be a boolean."})
+            allowed[bkey] = body[bkey]
+    if "scenario" in body:
+        if not isinstance(body["scenario"], str) or not _SCENARIO_RE.fullmatch(body["scenario"]):
+            return _resp(400, {"error": "scenario must contain only letters, digits, underscores, or hyphens."})
+        allowed["scenario"] = body["scenario"]
     if not allowed:
         return _resp(400, {"error": "No updatable fields provided"})
-    TRIPS.update_item(
-        Key={"tripId": trip_id},
-        UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in allowed),
-        ExpressionAttributeNames={f"#{k}": k for k in allowed},
-        ExpressionAttributeValues=_dec({f":{k}": v for k, v in allowed.items()}),
-    )
+    try:
+        TRIPS.update_item(
+            Key={"tripId": trip_id},
+            UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in allowed),
+            ConditionExpression="attribute_exists(tripId)",
+            ExpressionAttributeNames={f"#{k}": k for k in allowed},
+            ExpressionAttributeValues=_dec({f":{k}": v for k, v in allowed.items()}),
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return _resp(404, {"error": "Trip not found"})
+        raise
     return _resp(200, {"tripId": trip_id, "updated": allowed})
 
 
 def _delete_trip(trip_id: str) -> Dict[str, Any]:
-    TRIPS.update_item(
-        Key={"tripId": trip_id},
-        UpdateExpression="SET #s = :ended",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":ended": "ENDED"},
-    )
+    try:
+        TRIPS.update_item(
+            Key={"tripId": trip_id},
+            UpdateExpression="SET #s = :ended",
+            ConditionExpression="attribute_exists(tripId)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":ended": "ENDED"},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return _resp(404, {"error": "Trip not found"})
+        raise
     try:
         scheduler.delete_schedule(Name=f"fog-{trip_id}", GroupName="default")
     except ClientError:
@@ -413,27 +518,39 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
     path = event.get("rawPath", "/")
     path_params = event.get("pathParameters") or {}
-    body = json.loads(event.get("body") or "{}") if event.get("body") else {}
+    raw_body = event.get("body")
+    if raw_body:
+        try:
+            body = json.loads(raw_body)
+        except (ValueError, TypeError):
+            return _resp(400, {"error": "Request body must be valid JSON."})
+        if not isinstance(body, dict):
+            return _resp(400, {"error": "Request body must be a JSON object."})
+    else:
+        body = {}
 
-    if method == "GET" and path == "/health":
-        return _resp(200, {"ok": True, "service": "fogmode"})
-    if method == "GET" and path == "/scenarios":
-        return _list_scenarios()
-    if method == "GET" and path.startswith("/weather/"):
-        stn = path_params.get("station", "CNB").upper()
-        return _resp(200, get_corridor_fog(stn, enable_live=True))
-    if method == "POST" and path == "/trips":
-        return _create_trip(body)
-    if method == "GET" and "id" in path_params and not path.endswith("/tick"):
-        return _get_trip(path_params["id"])
-    if method == "PATCH" and "id" in path_params:
-        return _patch_trip(path_params["id"], body)
-    if method == "DELETE" and "id" in path_params:
-        return _delete_trip(path_params["id"])
-    if method == "POST" and "id" in path_params and path.endswith("/tick"):
-        res = _invoke_evaluator(path_params["id"])
-        return _resp(200, res)
-    if method == "POST" and "id" in path_params and path.endswith("/explain"):
-        return _explain_trip_route(path_params["id"], body)
-
-    return _resp(404, {"error": f"Unknown route {method} {path}"})
+    try:
+        if method == "GET" and path == "/health":
+            return _resp(200, {"ok": True, "service": "fogmode"})
+        if method == "GET" and path == "/scenarios":
+            return _list_scenarios()
+        if method == "GET" and path.startswith("/weather/"):
+            stn = path_params.get("station", "CNB").upper()
+            return _resp(200, get_corridor_fog(stn, enable_live=True))
+        if method == "POST" and path == "/trips":
+            return _create_trip(body)
+        if method == "GET" and "id" in path_params and not path.endswith("/tick"):
+            return _get_trip(path_params["id"])
+        if method == "PATCH" and "id" in path_params:
+            return _patch_trip(path_params["id"], body)
+        if method == "DELETE" and "id" in path_params:
+            return _delete_trip(path_params["id"])
+        if method == "POST" and "id" in path_params and path.endswith("/tick"):
+            res = _invoke_evaluator(path_params["id"])
+            return _resp(200, res)
+        if method == "POST" and "id" in path_params and path.endswith("/explain"):
+            return _explain_trip_route(path_params["id"], body)
+        return _resp(404, {"error": f"Unknown route {method} {path}"})
+    except Exception as exc:
+        print(json.dumps({"level": "ERROR", "msg": "tripapi_unhandled_error", "method": method, "path": path, "err": str(exc)}))
+        return _resp(500, {"error": "Internal server error"})

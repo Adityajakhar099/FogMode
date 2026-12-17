@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import urllib.parse
 import urllib.request
 from math import isfinite
 from pathlib import Path
@@ -24,10 +26,16 @@ def _finite_float(val: Any, name: str) -> float:
     return f
 
 SCENARIO_DIR = Path(__file__).resolve().parents[1] / "scenarios"
+_SCENARIO_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def load_scenario(name: str) -> Dict[str, Any]:
-    path = SCENARIO_DIR / f"{name}.json"
+    if not isinstance(name, str) or not _SCENARIO_NAME_RE.fullmatch(name):
+        raise ValueError("Invalid scenario name")
+    base = SCENARIO_DIR.resolve()
+    path = (SCENARIO_DIR / f"{name}.json").resolve()
+    if path.parent != base:
+        raise ValueError("Invalid scenario name")
     if not path.exists():
         path = SCENARIO_DIR / "fog_patch.json"
     with path.open("r", encoding="utf-8") as fh:
@@ -124,7 +132,8 @@ class HttpProvider(StatusProvider):
     ) -> Optional[Dict[str, Any]]:
         if not self.base_url:
             return None
-        url = f"{self.base_url}/status?train={train_no}&date={date}&station={transfer_stn}"
+        qs = urllib.parse.urlencode({"train": str(train_no), "date": str(date), "station": str(transfer_stn)})
+        url = f"{self.base_url}/status?{qs}"
         headers = {"Accept": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
