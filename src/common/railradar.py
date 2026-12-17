@@ -155,6 +155,19 @@ def fetch_live_train(
 
     norm_status = normalize_train_status(train_status, has_delay=delay is not None)
     cur_loc = data.get("currentLocation") or {}
+    cur_code = str(cur_loc.get("stationCode") or "").upper()
+    cur_lat = cur_loc.get("lat")
+    cur_lon = cur_loc.get("lng") if cur_loc.get("lng") is not None else cur_loc.get("lon")
+    if (cur_lat is None or cur_lon is None) and cur_code:
+        # Look up exact GPS from cached full schedule (zero extra API call if already cached)
+        sched_cached = _RESP_CACHE.get(f"/trains/{tno}")
+        if sched_cached:
+            for st_row in sched_cached[1].get("route") or []:
+                st_obj = st_row.get("station") or {}
+                if str(st_obj.get("code") or "").upper() == cur_code:
+                    cur_lat = st_obj.get("lat")
+                    cur_lon = st_obj.get("lng")
+                    break
 
     return {
         "t_min": round(t_min, 2),
@@ -167,6 +180,8 @@ def fetch_live_train(
         "platform": platform,
         "current_station": cur_loc.get("stationCode"),
         "current_station_name": cur_loc.get("stationName"),
+        "current_lat": cur_lat,
+        "current_lon": cur_lon,
         "speed_kmh": cur_loc.get("speedKmh"),
         "last_updated_at": data.get("lastUpdatedAt"),
     }
@@ -180,10 +195,13 @@ def fetch_train_schedule(train_no: str) -> Optional[Dict[str, Any]]:
         return None
     train_info = data.get("train") or {}
     halts = []
+    all_points = []
     for stop in data.get("route") or []:
+        st = stop.get("station") or {}
+        if st.get("code") and st.get("lat") is not None and st.get("lng") is not None:
+            all_points.append({"code": str(st["code"]).upper(), "lat": float(st["lat"]), "lon": float(st["lng"])})
         if not stop.get("isHalt"):
             continue
-        st = stop.get("station") or {}
         halts.append(
             {
                 "code": st.get("code"),
@@ -203,6 +221,7 @@ def fetch_train_schedule(train_no: str) -> Optional[Dict[str, Any]]:
         "source": (train_info.get("source") or {}).get("code"),
         "destination": (train_info.get("destination") or {}).get("code"),
         "halts": halts,
+        "routePoints": all_points,
     }
 
 

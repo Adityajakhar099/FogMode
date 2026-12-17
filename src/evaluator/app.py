@@ -635,7 +635,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             {
                 "leg1LiveMeta": {
                     k: rep1[k]
-                    for k in ("train_name", "platform", "current_station", "current_station_name", "speed_kmh", "last_updated_at")
+                    for k in ("train_name", "platform", "current_station", "current_station_name", "current_lat", "current_lon", "speed_kmh", "last_updated_at")
                     if rep1.get(k) is not None
                 }
             }
@@ -646,7 +646,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             {
                 "leg2LiveMeta": {
                     k: rep2[k]
-                    for k in ("train_name", "platform", "current_station", "current_station_name", "speed_kmh", "last_updated_at")
+                    for k in ("train_name", "platform", "current_station", "current_station_name", "current_lat", "current_lon", "speed_kmh", "last_updated_at")
                     if rep2.get(k) is not None
                 }
             }

@@ -163,6 +163,31 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
                     for h in span1
                     if h.get("code") and h.get("lat") is not None and h.get("lon") is not None
                 }
+                # Full passenger segment stops & sampled railway polyline for live map
+                seg1_halts = h1_list[idx_b : idx_t + 1] if idx_b <= idx_t else h1_list[: idx_t + 1]
+                auto_leg1["mapStops"] = [
+                    {
+                        "code": str(h["code"]).upper(),
+                        "name": h.get("name", h["code"]),
+                        "lat": h["lat"],
+                        "lon": h["lon"],
+                        "arrival": str(h.get("arrival") or "")[:5],
+                        "departure": str(h.get("departure") or "")[:5],
+                        "platform": str(h.get("platform") or ""),
+                    }
+                    for h in seg1_halts
+                    if h.get("code") and h.get("lat") is not None and h.get("lon") is not None
+                ]
+                pts1 = s1.get("routePoints") or []
+                p1_start = next((i for i, p in enumerate(pts1) if p["code"] == (boarding or auto_leg1["origin"])), 0)
+                p1_end = next((i for i, p in enumerate(pts1) if p["code"] == transfer_stn), len(pts1) - 1)
+                if pts1 and p1_start <= p1_end:
+                    sl1 = pts1[p1_start : p1_end + 1]
+                    step1 = max(1, len(sl1) // 35)
+                    sampled1 = sl1[::step1]
+                    if sampled1[-1] != sl1[-1]:
+                        sampled1.append(sl1[-1])
+                    auto_leg1["mapPath"] = [[round(p["lat"], 4), round(p["lon"], 4)] for p in sampled1]
         if s2 and s2.get("halts"):
             h2_list = s2["halts"]
             auto_leg2["trainName"] = s2.get("name", "")
@@ -184,6 +209,31 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
                     for h in span2
                     if h.get("code") and h.get("lat") is not None and h.get("lon") is not None
                 }
+                idx_d2 = h2_list.index(h2_dest) if h2_dest else len(h2_list) - 1
+                seg2_halts = h2_list[idx_t2 : idx_d2 + 1] if idx_t2 <= idx_d2 else h2_list[idx_t2:]
+                auto_leg2["mapStops"] = [
+                    {
+                        "code": str(h["code"]).upper(),
+                        "name": h.get("name", h["code"]),
+                        "lat": h["lat"],
+                        "lon": h["lon"],
+                        "arrival": str(h.get("arrival") or "")[:5],
+                        "departure": str(h.get("departure") or "")[:5],
+                        "platform": str(h.get("platform") or ""),
+                    }
+                    for h in seg2_halts
+                    if h.get("code") and h.get("lat") is not None and h.get("lon") is not None
+                ]
+                pts2 = s2.get("routePoints") or []
+                p2_start = next((i for i, p in enumerate(pts2) if p["code"] == transfer_stn), 0)
+                p2_end = next((i for i, p in enumerate(pts2) if p["code"] == dest_stn), len(pts2) - 1)
+                if pts2 and p2_start <= p2_end:
+                    sl2 = pts2[p2_start : p2_end + 1]
+                    step2 = max(1, len(sl2) // 35)
+                    sampled2 = sl2[::step2]
+                    if sampled2[-1] != sl2[-1]:
+                        sampled2.append(sl2[-1])
+                    auto_leg2["mapPath"] = [[round(p["lat"], 4), round(p["lon"], 4)] for p in sampled2]
             if h2_dest:
                 auto_leg2["destName"] = h2_dest.get("name", dest_stn)
                 auto_leg2["destArr"] = str(h2_dest.get("arrival") or h2_dest.get("departure") or "")[:5]

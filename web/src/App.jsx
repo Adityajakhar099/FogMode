@@ -5,6 +5,7 @@ import {
   Bell,
   CloudFog,
   FastForward,
+  LogOut,
   MapPin,
   MessageSquare,
   Pause,
@@ -28,6 +29,7 @@ import {
   YAxis
 } from "recharts";
 import { api } from "./api";
+import JourneyMap from "./JourneyMap";
 import {
   computeJourneyGap,
   dedupeUncertaintyReasons,
@@ -101,6 +103,13 @@ export default function App() {
   const [question, setQuestion] = useState("");
   const [explanation, setExplanation] = useState(null);
   const [explaining, setExplaining] = useState(false);
+  const [focusTarget, setFocusTarget] = useState("all");
+  const [focusSeq, setFocusSeq] = useState(0);
+
+  const focusMap = (target) => {
+    setFocusTarget(target);
+    setFocusSeq((n) => n + 1);
+  };
 
   const autoRef = useRef(null);
 
@@ -436,22 +445,21 @@ export default function App() {
             </span>
           )}
           {trip && (
-            <button className="btn btn-outline btn-sm" onClick={handleStopTrip}>
-              <PlusCircle size={14} /> New Journey
+            <button className="end-journey-btn" onClick={handleStopTrip}>
+              <LogOut size={14} /> End Journey
             </button>
           )}
         </div>
       </header>
 
-      <main className="container">
-        {error && (
-          <div className="error-box" role="alert">
-            {error}
-          </div>
-        )}
-
-        {!trip ? (
-          mode === "live" ? (
+      {!trip ? (
+        <main className="container">
+          {error && (
+            <div className="error-box" role="alert">
+              {error}
+            </div>
+          )}
+          {mode === "live" ? (
             <form onSubmit={handleStartLiveTrip}>
               {/* STEP 1: TRAIN 1 */}
               <section className="step-card">
@@ -797,283 +805,228 @@ export default function App() {
                 </div>
               </form>
             </section>
-          )
-        ) : (
-          /* CLEAN ACTIVE PROTECTION DASHBOARD */
-          <>
+          )}
+        </main>
+      ) : (
+        /* ===== 30% LEFT TEXTUAL INFO | 70% RIGHT INTERACTIVE LIVE RAILWAY MAP ===== */
+        <div className="split-dashboard">
+          <aside className="left-panel">
+            {error && (
+              <div className="error-box" role="alert">
+                {error}
+              </div>
+            )}
+
             {subStatus === "pending_confirmation" && (
               <div className="demo-bar" style={{ background: "#eef5ff", borderColor: "#b6d2fa" }}>
-                <Bell size={16} color="#0B57D0" />
-                <span>
-                  <strong>Confirm your email:</strong> Click the AWS SNS confirmation link in your inbox so
-                  alert emails can be delivered.
+                <Bell size={15} color="#0B57D0" />
+                <span style={{ fontSize: "0.8rem" }}>
+                  <strong>Confirm your email:</strong> Click the AWS SNS confirmation link in your inbox.
                 </span>
               </div>
             )}
 
-            {/* HERO RISK BANNER */}
-            <div className={`risk-banner risk-${trip.state || "UNKNOWN"}`}>
-              <div>
-                <div className="risk-state">
-                  {stateMeta?.label || trip.state} · {isSim ? "Demo Simulation" : "Live Real-Time Protection"}
+            {/* COMPACT HERO RISK CARD */}
+            <div className={`risk-banner risk-${trip.state || "UNKNOWN"}`} style={{ padding: "14px 16px", marginBottom: 12 }}>
+              <div style={{ width: "100%" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span className="risk-state">{stateMeta?.label || trip.state}</span>
+                  <span className={`badge ${isSim ? "warn" : "live"}`}>
+                    {isSim ? "Demo" : "Live RailRadar"}
+                  </span>
                 </div>
-                <div className="risk-pct">
-                  {trip.lastP !== null && trip.lastP !== undefined
-                    ? `${Math.round(Number(trip.lastP) * 100)}%`
-                    : "—"}
+                <div style={{ display: "flex", alignItems: "baseline", gap: 10, margin: "4px 0" }}>
+                  <span className="risk-pct" style={{ fontSize: "2.2rem", margin: 0 }}>
+                    {trip.lastP !== null && trip.lastP !== undefined
+                      ? `${Math.round(Number(trip.lastP) * 100)}%`
+                      : "—"}
+                  </span>
+                  <span style={{ fontSize: "0.82rem", opacity: 0.92 }}>missed-connection risk</span>
                 </div>
-                <div style={{ fontSize: "0.94rem", opacity: 0.96 }}>
+                <div style={{ fontSize: "0.82rem", opacity: 0.95 }}>
                   {stateMeta?.summary || "Monitoring your connection automatically."}
                 </div>
-              </div>
-              <div style={{ textAlign: "right" }}>
-                <div style={{ fontWeight: 700, fontSize: "1.02rem" }}>
-                  {trip.leg1?.boardingStn ? `${trip.leg1.boardingStn} → ` : ""}
-                  {trip.transferStn} → {trip.destStn}
+                <div style={{ fontSize: "0.78rem", opacity: 0.9, marginTop: 6 }}>
+                  <strong>
+                    {trip.leg1?.boardingStn ? `${trip.leg1.boardingStn} → ` : ""}
+                    {trip.transferStn} → {trip.destStn}
+                  </strong>{" "}
+                  · Gap {Math.round(Number(trip.gapMin || 0))}m · Transfer ~{Math.round(Number(trip.mctMin || 0))}m
                 </div>
-                <div style={{ fontSize: "0.84rem", opacity: 0.92, marginTop: 2 }}>
-                  Gap {Math.round(Number(trip.gapMin || 0))}m · Transfer ~{Math.round(Number(trip.mctMin || 0))}m ·
-                  Buffer {Math.round(Number(trip.gapMin || 0) - Number(trip.mctMin || 0))}m
-                </div>
-                <div style={{ marginTop: 8, display: "flex", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
-                  <span className={`badge ${isSim ? "warn" : "live"}`}>
-                    {isSim ? `Simulated (${trip.scenario})` : "Live · RailRadar + Open-Meteo"}
-                  </span>
+                <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button
                     className="btn btn-outline btn-sm"
-                    onClick={isSim ? handleTick : () => handleTick()}
+                    onClick={handleTick}
                     disabled={ticking || trip.status === "ENDED"}
                   >
-                    <RefreshCw size={13} /> {ticking ? "Checking..." : isSim ? "Step +10m" : "Check Live Now"}
+                    <RefreshCw size={13} /> {ticking ? "Updating..." : isSim ? "Step +10m" : "Refresh Live"}
+                  </button>
+                  <button className="end-journey-btn" onClick={handleStopTrip}>
+                    <LogOut size={13} /> End Journey
                   </button>
                 </div>
               </div>
             </div>
 
-            {/* DEMO PLAYBACK BAR (ONLY SHOWN IN SIMULATOR MODE) */}
-            {isSim && (
-              <div className="demo-bar">
-                <strong style={{ fontSize: "0.82rem" }}>Demo Controls ({fmtClock(trip.simNowMin)}):</strong>
-                <button
-                  className="btn btn-primary btn-sm"
-                  onClick={handleTick}
-                  disabled={ticking || trip.status === "ENDED"}
-                >
-                  <FastForward size={14} /> Step +10m
-                </button>
-                <button
-                  className={`btn btn-sm ${autoPlay ? "btn-danger" : "btn-orange"}`}
-                  onClick={() => setAutoPlay((v) => !v)}
-                  disabled={trip.status === "ENDED"}
-                >
-                  {autoPlay ? <Pause size={14} /> : <Play size={14} />} {autoPlay ? "Pause" : "Auto-Play"}
-                </button>
-                <button
-                  className={`btn btn-sm ${trip.dropFeed ? "btn-danger" : "btn-outline"}`}
-                  onClick={() => handlePatch({ dropFeed: !trip.dropFeed })}
-                >
-                  <Radio size={14} /> {trip.dropFeed ? "Restore Feed" : "Drop Feed"}
-                </button>
+            {/* TRAIN 1 CARD (click to focus map on live Train 1) */}
+            <div className="compact-card clickable-card" onClick={() => focusMap("t1")} title="Click to locate Train 1 on map">
+              <h3>
+                <span>
+                  <Train size={15} color="#0B57D0" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  Train 1 · {trip.leg1?.train}
+                </span>
+                <span className="badge">{trip.effectiveFog || trip.fog} fog</span>
+              </h3>
+              <div className="muted" style={{ fontSize: "0.8rem" }}>
+                {trip.leg1?.trainName || trip.leg1LiveMeta?.train_name || "Feeder Train"} ·{" "}
+                {trip.leg1?.boardingStn ? `${trip.leg1.boardingStn} → ` : ""}
+                {trip.transferStn}
               </div>
-            )}
-
-            {/* SIDE-BY-SIDE TRAIN 1 & TRAIN 2 LIVE CARDS */}
-            <div className="grid-2" style={{ marginBottom: 16 }}>
-              <div className="train-summary-card">
-                <h3>
-                  <span>
-                    <Train size={16} color="#0B57D0" style={{ verticalAlign: "-2px", marginRight: 6 }} />
-                    Train 1 · {trip.leg1?.train}
-                  </span>
-                  <span className="badge">{trip.effectiveFog || trip.fog} fog</span>
-                </h3>
-                <div className="muted">
-                  {trip.leg1?.trainName || trip.leg1LiveMeta?.train_name || "Feeder Train"} ·{" "}
-                  {trip.leg1?.boardingStn ? `${trip.leg1.boardingStn} → ` : ""}
-                  {trip.transferStn}
+              {trip.leg1LiveMeta?.current_station_name && (
+                <div className="muted" style={{ marginTop: 4, color: "#0B57D0", fontWeight: 600, fontSize: "0.8rem" }}>
+                  <MapPin size={12} style={{ verticalAlign: "-2px" }} /> Near {trip.leg1LiveMeta.current_station_name}
+                  {trip.leg1LiveMeta.platform ? ` · PF ${trip.leg1LiveMeta.platform}` : ""}
                 </div>
-                {trip.leg1LiveMeta?.current_station_name && (
-                  <div className="muted" style={{ marginTop: 4, color: "#0B57D0", fontWeight: 600 }}>
-                    <MapPin size={13} style={{ verticalAlign: "-2px" }} /> Currently near{" "}
-                    {trip.leg1LiveMeta.current_station_name}
-                    {trip.leg1LiveMeta.platform ? ` · Expected PF ${trip.leg1LiveMeta.platform}` : ""}
-                  </div>
-                )}
-
-                <div className="kv-list">
-                  <div className="kv">
-                    <div className="k">Sched. Arrival ({trip.transferStn})</div>
-                    <div className="v">{hhmm(trip.leg1?.schedArr)}</div>
-                  </div>
-                  <div className="kv">
-                    <div className="k">Predicted Arrival Delay</div>
-                    <div className="v">
-                      {trip.mu !== null && trip.mu !== undefined
-                        ? `+${Math.round(Number(trip.mu))}m (±${Math.round(Number(trip.sigma || 0))}m)`
-                        : "Unavailable"}
-                    </div>
-                  </div>
-                  <div className="kv">
-                    <div className="k">Route Min Visibility</div>
-                    <div className="v">
-                      {trip.weather?.minVisibilityM != null
-                        ? `${Math.round(Number(trip.weather.minVisibilityM))} m`
-                        : "Preset"}
-                    </div>
-                  </div>
-                  <div className="kv">
-                    <div className="k">Update Freshness</div>
-                    <div className="v">{fmtMinutes(trip.staleMin)} ago</div>
+              )}
+              <div className="kv-list" style={{ marginTop: 8 }}>
+                <div className="kv">
+                  <div className="k">Arr {trip.transferStn}</div>
+                  <div className="v">{hhmm(trip.leg1?.schedArr)}</div>
+                </div>
+                <div className="kv">
+                  <div className="k">Pred. Delay</div>
+                  <div className="v">
+                    {trip.mu != null ? `+${Math.round(Number(trip.mu))}m (±${Math.round(Number(trip.sigma || 0))}m)` : "—"}
                   </div>
                 </div>
-
-                {trip.weather?.segments?.length > 0 && (
-                  <div className="weather-chip-row">
-                    {trip.weather.segments.map((seg) => (
-                      <span key={seg.station} className="weather-chip">
-                        <strong>{seg.station}</strong> {Math.round(seg.minVisibilityM)}m · {seg.tempC}°C
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="train-summary-card">
-                <h3>
-                  <span>
-                    <Train size={16} color="#FF9900" style={{ verticalAlign: "-2px", marginRight: 6 }} />
-                    Train 2 · {trip.leg2?.train}
-                  </span>
-                  <span className="badge">{trip.effectiveFogLeg2 || trip.effectiveFog || trip.fog} fog</span>
-                </h3>
-                <div className="muted">
-                  {trip.leg2?.trainName || trip.leg2LiveMeta?.train_name || "Connecting Train"} ·{" "}
-                  {trip.transferStn} → {trip.destStn}
-                </div>
-                {trip.leg2LiveMeta?.current_station_name && (
-                  <div className="muted" style={{ marginTop: 4, color: "#0B57D0", fontWeight: 600 }}>
-                    <MapPin size={13} style={{ verticalAlign: "-2px" }} /> Currently near{" "}
-                    {trip.leg2LiveMeta.current_station_name}
-                    {trip.leg2LiveMeta.platform ? ` · PF ${trip.leg2LiveMeta.platform}` : ""}
-                  </div>
-                )}
-
-                <div className="kv-list">
-                  <div className="kv">
-                    <div className="k">Sched. Departure ({trip.transferStn})</div>
-                    <div className="v">{hhmm(trip.leg2?.schedDep)}</div>
-                  </div>
-                  <div className="kv">
-                    <div className="k">Connecting Train Delay</div>
-                    <div className="v" style={{ fontSize: "0.86rem" }}>
-                      {formatConnectingDelay(trip).text}
-                    </div>
-                  </div>
-                  <div className="kv">
-                    <div className="k">Route Min Visibility</div>
-                    <div className="v">
-                      {trip.weatherLeg2?.minVisibilityM != null
-                        ? `${Math.round(Number(trip.weatherLeg2.minVisibilityM))} m`
-                        : "Preset"}
-                    </div>
-                  </div>
-                  <div className="kv">
-                    <div className="k">Destination Arrival</div>
-                    <div className="v">{trip.leg2?.destArr || "See schedule"}</div>
+                <div className="kv">
+                  <div className="k">Route Fog Vis</div>
+                  <div className="v">
+                    {trip.weather?.minVisibilityM != null ? `${Math.round(Number(trip.weather.minVisibilityM))}m` : "Preset"}
                   </div>
                 </div>
-
-                {trip.weatherLeg2?.segments?.length > 0 && (
-                  <div className="weather-chip-row">
-                    {trip.weatherLeg2.segments.map((seg) => (
-                      <span key={seg.station} className="weather-chip">
-                        <strong>{seg.station}</strong> {Math.round(seg.minVisibilityM)}m · {seg.tempC}°C
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <div className="kv">
+                  <div className="k">Freshness</div>
+                  <div className="v">{fmtMinutes(trip.staleMin)} ago</div>
+                </div>
               </div>
             </div>
 
-            {/* NEXT 3 BACKUP TRAINS & ALERTS */}
-            <div className="grid-2">
-              <section className="card">
-                <h2>
-                  <Train size={18} color="#0B57D0" /> Backup Connecting Trains ({trip.transferStn} → {trip.destStn})
-                </h2>
-                {options.length > 0 ? (
-                  options.map((opt) => (
-                    <div key={opt.train} className="option-item">
-                      <div>
-                        <div style={{ fontWeight: 700, color: "#0B1F3A" }}>
-                          {opt.depLabel} · {opt.train} {opt.name}
-                        </div>
-                        <div className="muted">
-                          {opt.arrLabel ? `Arrives ${trip.destStn} ${opt.arrLabel} · ` : ""}
-                          {opt.isDemo ? "Illustrative demo schedule" : "Live RailRadar schedule"}
-                        </div>
-                      </div>
-                      <span className="badge">Wait ~{opt.waitMin}m</span>
-                    </div>
-                  ))
-                ) : (
-                  <p className="muted">
-                    {data?.recommendations?.explanation || "No backup trains found for this route."}
-                  </p>
-                )}
-                <p className="muted" style={{ fontSize: "0.76rem", marginBottom: 0 }}>
-                  Advisory only — confirm live seat availability & platforms on IRCTC/NTES.
-                </p>
-              </section>
+            {/* TRAIN 2 CARD (click to focus map on live Train 2) */}
+            <div className="compact-card clickable-card" onClick={() => focusMap("t2")} title="Click to locate Train 2 on map">
+              <h3>
+                <span>
+                  <Train size={15} color="#D97706" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  Train 2 · {trip.leg2?.train}
+                </span>
+                <span className="badge">{trip.effectiveFogLeg2 || trip.effectiveFog || trip.fog} fog</span>
+              </h3>
+              <div className="muted" style={{ fontSize: "0.8rem" }}>
+                {trip.leg2?.trainName || trip.leg2LiveMeta?.train_name || "Connecting Train"} · {trip.transferStn} →{" "}
+                {trip.destStn}
+              </div>
+              {trip.leg2LiveMeta?.current_station_name && (
+                <div className="muted" style={{ marginTop: 4, color: "#B45309", fontWeight: 600, fontSize: "0.8rem" }}>
+                  <MapPin size={12} style={{ verticalAlign: "-2px" }} /> Near {trip.leg2LiveMeta.current_station_name}
+                  {trip.leg2LiveMeta.platform ? ` · PF ${trip.leg2LiveMeta.platform}` : ""}
+                </div>
+              )}
+              <div className="kv-list" style={{ marginTop: 8 }}>
+                <div className="kv">
+                  <div className="k">Dep {trip.transferStn}</div>
+                  <div className="v">{hhmm(trip.leg2?.schedDep)}</div>
+                </div>
+                <div className="kv">
+                  <div className="k">Train 2 Delay</div>
+                  <div className="v" style={{ fontSize: "0.82rem" }}>
+                    {formatConnectingDelay(trip).text}
+                  </div>
+                </div>
+                <div className="kv">
+                  <div className="k">Route Fog Vis</div>
+                  <div className="v">
+                    {trip.weatherLeg2?.minVisibilityM != null ? `${Math.round(Number(trip.weatherLeg2.minVisibilityM))}m` : "Preset"}
+                  </div>
+                </div>
+                <div className="kv">
+                  <div className="k">Dest Arrival</div>
+                  <div className="v">{trip.leg2?.destArr || "See schedule"}</div>
+                </div>
+              </div>
+            </div>
 
-              <section className="card">
-                <h2>
-                  <Bell size={18} color="#FF9900" /> Automatic Alerts Sent ({alerts.length})
-                </h2>
-                {alerts.length > 0 ? (
-                  alerts.map((a, idx) => (
-                    <div key={idx} className="alert-item">
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <strong>
-                          {String(a.state).replace("_", " ")} (
-                          {a.p != null ? `${Math.round(a.p * 100)}%` : "—"})
-                        </strong>
-                        <span className="badge live">AWS SNS Sent</span>
+            {/* BACKUP TRAINS */}
+            <div className="compact-card">
+              <h3>
+                <span>Backup Trains ({trip.transferStn} → {trip.destStn})</span>
+              </h3>
+              {options.length > 0 ? (
+                options.map((opt) => (
+                  <div key={opt.train} className="option-item" style={{ padding: "8px 10px" }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: "0.82rem", color: "#0B1F3A" }}>
+                        {opt.depLabel} · {opt.train} {opt.name}
                       </div>
-                      <div className="muted" style={{ marginTop: 2 }}>
-                        Reason: {a.why}
+                      <div className="muted" style={{ fontSize: "0.74rem" }}>
+                        {opt.arrLabel ? `Arr ${opt.arrLabel} · ` : ""}
+                        {opt.isDemo ? "Demo timetable" : "Live RailRadar"}
                       </div>
                     </div>
-                  ))
-                ) : (
-                  <p className="muted">
-                    No alerts triggered yet. AWS EventBridge automatically checks your journey in the background
-                    and emails you only when action is needed.
-                  </p>
-                )}
-              </section>
+                    <span className="badge">Wait ~{opt.waitMin}m</span>
+                  </div>
+                ))
+              ) : (
+                <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
+                  {data?.recommendations?.explanation || "No backup trains found."}
+                </p>
+              )}
+            </div>
+
+            {/* ALERTS */}
+            <div className="compact-card">
+              <h3>
+                <span>
+                  <Bell size={14} color="#FF9900" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  SNS Alerts Sent ({alerts.length})
+                </span>
+              </h3>
+              {alerts.length > 0 ? (
+                alerts.map((a, idx) => (
+                  <div key={idx} className="alert-item" style={{ padding: "7px 9px" }}>
+                    <strong style={{ fontSize: "0.8rem" }}>
+                      {String(a.state).replace("_", " ")} ({a.p != null ? `${Math.round(a.p * 100)}%` : "—"})
+                    </strong>
+                    <div className="muted" style={{ fontSize: "0.75rem" }}>
+                      {a.why}
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <p className="muted" style={{ margin: 0, fontSize: "0.78rem" }}>
+                  AWS EventBridge monitors automatically and emails you if risk rises.
+                </p>
+              )}
             </div>
 
             {/* FOCUSED EXPLAINER */}
-            <section className="card">
-              <h2>
-                <MessageSquare size={18} color="#0B57D0" /> Ask Fog Mode
-              </h2>
+            <div className="compact-card">
+              <h3>
+                <span>
+                  <MessageSquare size={14} color="#0B57D0" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  Ask Fog Mode
+                </span>
+              </h3>
               <div className="chips">
-                {[
-                  "Why is my connection at this risk level?",
-                  "How fresh is the train data?",
-                  "What are my next backup trains?"
-                ].map((q) => (
-                  <button key={q} className="chip" onClick={() => handleExplain(q)} disabled={explaining}>
+                {["Why this risk?", "Data freshness?", "Next trains?"].map((q) => (
+                  <button key={q} className="chip" style={{ fontSize: "0.73rem" }} onClick={() => handleExplain(q)} disabled={explaining}>
                     {q}
                   </button>
                 ))}
               </div>
-              <div style={{ display: "flex", gap: 8 }}>
+              <div style={{ display: "flex", gap: 6 }}>
                 <input
-                  style={{ flex: 1 }}
-                  placeholder="Ask about your connection, fog visibility, or backup trains..."
+                  style={{ flex: 1, padding: "7px 9px", fontSize: "0.82rem" }}
+                  placeholder="Ask about fog, delay, or backups..."
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && handleExplain()}
@@ -1083,47 +1036,34 @@ export default function App() {
                 </button>
               </div>
               {explanation && (
-                <div className="explain-box">
-                  <div style={{ fontWeight: 600, marginBottom: 6 }}>{explanation.answer}</div>
-                  <div className="muted" style={{ fontSize: "0.78rem" }}>
-                    {explanation.disclaimer}
-                  </div>
+                <div className="explain-box" style={{ padding: "9px 10px", fontSize: "0.8rem" }}>
+                  <div style={{ fontWeight: 600 }}>{explanation.answer}</div>
                 </div>
               )}
-            </section>
+            </div>
 
-            {/* COLLAPSIBLE TECHNICAL DIAGNOSTICS & CHART (Keeps main screen clean!) */}
-            <details className="diag-box">
-              <summary>Technical Diagnostics & Missed-Connection Trend Chart</summary>
-              <div style={{ marginTop: 14 }}>
-                <div style={{ width: "100%", height: 220 }}>
+            {/* COLLAPSIBLE CHART & DIAGNOSTICS */}
+            <details className="diag-box" style={{ padding: "10px 12px", marginTop: 0 }}>
+              <summary style={{ fontSize: "0.84rem" }}>Risk Trend Chart & Diagnostics</summary>
+              <div style={{ marginTop: 10 }}>
+                <div style={{ width: "100%", height: 170 }}>
                   <ResponsiveContainer>
-                    <AreaChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
+                    <AreaChart data={chartData} margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e9f4" />
-                      <XAxis dataKey="time" fontSize={12} />
-                      <YAxis domain={[0, 100]} unit="%" fontSize={12} />
-                      <Tooltip formatter={(v) => [`${v}%`, "Risk Score"]} />
-                      <ReferenceLine y={20} stroke="#b45309" strokeDasharray="4 4" />
+                      <XAxis dataKey="time" fontSize={10} />
+                      <YAxis domain={[0, 100]} unit="%" fontSize={10} />
+                      <Tooltip formatter={(v) => [`${v}%`, "Risk"]} />
                       <ReferenceLine y={50} stroke="#c2410c" strokeDasharray="4 4" />
                       <ReferenceLine y={80} stroke="#b91c1c" strokeDasharray="4 4" />
-                      <Area
-                        type="monotone"
-                        dataKey="pct"
-                        stroke="#0B57D0"
-                        strokeWidth={2.5}
-                        fill="#dbeafe"
-                        fillOpacity={0.7}
-                      />
+                      <Area type="monotone" dataKey="pct" stroke="#0B57D0" strokeWidth={2} fill="#dbeafe" fillOpacity={0.7} />
                     </AreaChart>
                   </ResponsiveContainer>
                 </div>
-                <p className="muted" style={{ marginTop: 10, fontSize: "0.8rem" }}>
-                  <strong>Confidence:</strong> {trip.confidence || "—"} ·{" "}
-                  <strong>Uncertainty:</strong> {trip.uncertaintyLevel || "—"} ·{" "}
-                  <strong>Source:</strong> {trip.dataSource || "—"} ({trip.dataKind || "—"})
+                <p className="muted" style={{ marginTop: 8, fontSize: "0.75rem" }}>
+                  Confidence: <strong>{trip.confidence || "—"}</strong> · Source: {trip.dataSource || "—"}
                 </p>
                 {dedupeUncertaintyReasons(trip.uncertaintyReasons).length > 0 && (
-                  <ul className="muted" style={{ fontSize: "0.8rem", marginTop: 4 }}>
+                  <ul className="muted" style={{ fontSize: "0.74rem", paddingLeft: 16 }}>
                     {dedupeUncertaintyReasons(trip.uncertaintyReasons).map((r, i) => (
                       <li key={i}>{formatUncertaintyReason(r)}</li>
                     ))}
@@ -1131,9 +1071,46 @@ export default function App() {
                 )}
               </div>
             </details>
-          </>
-        )}
-      </main>
+          </aside>
+
+          {/* RIGHT 70% FULL-HEIGHT INTERACTIVE LIVE RAILWAY MAP */}
+          <section className="right-map-panel" aria-label="Live Railway Route Map">
+            <JourneyMap
+              trip={trip}
+              stations={stations}
+              isSim={isSim}
+              focusTarget={focusTarget}
+              focusSeq={focusSeq}
+            />
+
+            {isSim && (
+              <div className="map-demo-overlay">
+                <strong style={{ fontSize: "0.78rem", color: "#0B1F3A" }}>{fmtClock(trip.simNowMin)}</strong>
+                <button
+                  className="btn btn-primary btn-sm"
+                  onClick={handleTick}
+                  disabled={ticking || trip.status === "ENDED"}
+                >
+                  <FastForward size={13} /> +10m
+                </button>
+                <button
+                  className={`btn btn-sm ${autoPlay ? "btn-danger" : "btn-orange"}`}
+                  onClick={() => setAutoPlay((v) => !v)}
+                  disabled={trip.status === "ENDED"}
+                >
+                  {autoPlay ? <Pause size={13} /> : <Play size={13} />} {autoPlay ? "Pause" : "Auto-Play"}
+                </button>
+                <button
+                  className={`btn btn-sm ${trip.dropFeed ? "btn-danger" : "btn-outline"}`}
+                  onClick={() => handlePatch({ dropFeed: !trip.dropFeed })}
+                >
+                  <Radio size={13} /> {trip.dropFeed ? "Restore" : "Drop Feed"}
+                </button>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 }
