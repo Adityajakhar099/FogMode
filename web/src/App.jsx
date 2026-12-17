@@ -241,7 +241,7 @@ export default function App() {
       try {
         const res = await api.tickTrip(tripId);
         await refreshTrip(tripId);
-        if (res.stopped || (res.nowMin && res.nowMin >= 240)) setAutoPlay(false);
+        if (res.stopped || (res.nowMin && res.nowMin >= 340)) setAutoPlay(false);
       } catch {
         setAutoPlay(false);
       }
@@ -1078,6 +1078,7 @@ export default function App() {
             <JourneyMap
               trip={trip}
               stations={stations}
+              options={options}
               isSim={isSim}
               focusTarget={focusTarget}
               focusSeq={focusSeq}

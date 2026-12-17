@@ -69,8 +69,8 @@ class SimulatorProvider(StatusProvider):
     def clock(self, trip: Dict[str, Any], now_epoch: float) -> Tuple[float, Dict[str, Any]]:
         step = float(trip.get("simStep", 10))
         prev_now = float(trip.get("simNowMin", 0))
-        # Start at t=30 on the first tick if currently 0 so the first evaluation has data
-        now_min = 30.0 if prev_now == 0 else min(240.0, prev_now + step)
+        # Start at t=30 on the first tick if currently 0; run to t=340 so demo shows arrival + leg-2 departure outcome
+        now_min = 30.0 if prev_now == 0 else min(340.0, prev_now + step)
         return now_min, {"simNowMin": now_min}
 
     def fetch(

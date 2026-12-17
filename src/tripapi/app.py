@@ -227,6 +227,13 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
                 pts2 = s2.get("routePoints") or []
                 p2_start = next((i for i, p in enumerate(pts2) if p["code"] == transfer_stn), 0)
                 p2_end = next((i for i, p in enumerate(pts2) if p["code"] == dest_stn), len(pts2) - 1)
+                if pts2 and p2_start > 0:
+                    in2 = pts2[: p2_start + 1]
+                    in_step = max(1, len(in2) // 25)
+                    in_sampled = in2[::in_step]
+                    if in_sampled[-1] != in2[-1]:
+                        in_sampled.append(in2[-1])
+                    auto_leg2["inboundPath"] = [[round(p["lat"], 4), round(p["lon"], 4)] for p in in_sampled]
                 if pts2 and p2_start <= p2_end:
                     sl2 = pts2[p2_start : p2_end + 1]
                     step2 = max(1, len(sl2) // 35)

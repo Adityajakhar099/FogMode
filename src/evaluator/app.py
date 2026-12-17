@@ -582,7 +582,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             confidence = "MEDIUM"
 
     new_ver = int(t.get("version", 0)) + 1
-    finished_sim = t.get("provider", "sim") == "sim" and now_min >= 240.0
+    finished_sim = t.get("provider", "sim") == "sim" and now_min >= 340.0
     upd: Dict[str, Any] = {
         "state": state,
         "lastP": score_rounded,

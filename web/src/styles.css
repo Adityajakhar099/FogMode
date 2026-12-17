@@ -844,3 +844,92 @@ details.diag-box summary {
 .end-journey-btn:hover {
   background: #b91c1c;
 }
+
+/* Floating Live Interchange Outcome HUD on Map */
+.map-outcome-hud {
+  position: absolute;
+  top: 12px;
+  left: 52px;
+  z-index: 800;
+  width: min(360px, calc(100% - 70px));
+  background: rgba(255, 255, 255, 0.96);
+  border-radius: 12px;
+  padding: 10px 13px;
+  border-left: 5px solid var(--blue);
+  box-shadow: 0 4px 16px rgba(11, 31, 58, 0.18);
+  backdrop-filter: blur(4px);
+}
+
+.hud-info { border-left-color: #0b57d0; }
+.hud-safe { border-left-color: #16a34a; background: rgba(240, 253, 244, 0.97); }
+.hud-warn { border-left-color: #d97706; background: rgba(255, 251, 235, 0.97); }
+.hud-danger { border-left-color: #dc2626; background: rgba(254, 242, 242, 0.98); }
+
+.hud-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.hud-badge {
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--navy);
+  color: #fff;
+}
+
+.hud-safe .hud-badge { background: #16a34a; }
+.hud-warn .hud-badge { background: #d97706; }
+.hud-danger .hud-badge { background: #dc2626; }
+
+.hud-clock {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.hud-headline {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--navy);
+  line-height: 1.3;
+}
+
+.hud-detail {
+  font-size: 0.76rem;
+  color: var(--muted);
+  margin-top: 3px;
+  line-height: 1.32;
+}
+
+.hud-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+  font-size: 0.76rem;
+  color: var(--navy);
+}
+
+.hud-first {
+  font-size: 0.73rem;
+  color: #334155;
+  margin-top: 4px;
+  font-style: italic;
+}
+
+.hud-backup {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: #fee2e2;
+  color: #991b1b;
+  font-size: 0.76rem;
+  border: 1px solid #fecaca;
+}
