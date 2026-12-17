@@ -764,6 +764,7 @@ def test_partial_weather_alert_and_explainer_include_warning():
         "staleMin": 0.0,
         "weatherIsPartial": True,
         "weatherCoverageWarning": "Partial weather coverage: 2/3 corridor stations matched.",
+        "weatherLeg2CoverageWarning": "Route weather notice (leg2): connecting-train inbound route unavailable; evaluated at transfer station only.",
     }
     _, body = render_alert(
         trip, "AT_RISK", 0.6, "escalated to AT_RISK", 28.0, 0.0, [],
@@ -775,7 +776,9 @@ def test_partial_weather_alert_and_explainer_include_warning():
     assert "2/3 corridor stations matched" in body
 
     exp = explain_trip(trip, [])
+    assert set(exp.keys()) == {"answer", "facts", "engine", "disclaimer"}
     assert any("2/3 corridor stations matched" in f for f in exp["facts"])
+    assert any("Connecting-train weather coverage:" in f for f in exp["facts"])
 
 
 

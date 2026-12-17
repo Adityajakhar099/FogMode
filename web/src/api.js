@@ -1,16 +1,30 @@
 const DEFAULT_API = "https://9xi29q1tv3.execute-api.ap-south-1.amazonaws.com";
 export const API_URL = (import.meta.env.VITE_API_URL || DEFAULT_API).replace(/\/$/, "");
+const DEFAULT_TIMEOUT_MS = 15000;
 
 async function req(path, opts = {}) {
-  const res = await fetch(`${API_URL}${path}`, {
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, headers, ...rest } = opts;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${API_URL}${path}`, {
+      headers: { "Content-Type": "application/json", ...(headers || {}) },
+      signal: controller.signal,
+      ...rest
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new Error("Request timed out while contacting the Fog Mode server. Please try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  return data;
 }
 
 export const api = {

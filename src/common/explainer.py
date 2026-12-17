@@ -152,6 +152,9 @@ def _deterministic_explain(
     bullets.append(f"Fog level: {fog}{weather_note} | Data age: {age_label} | Provenance: {source} ({kind})")
     if trip.get("weatherCoverageWarning"):
         bullets.append(f"Weather coverage: {trip['weatherCoverageWarning']}")
+    leg2_wx_warn = trip.get("weatherLeg2CoverageWarning")
+    if leg2_wx_warn and leg2_wx_warn != trip.get("weatherCoverageWarning"):
+        bullets.append(f"Connecting-train weather coverage: {leg2_wx_warn}")
     if uncertainty:
         bullets.append(f"Uncertainty level: {uncertainty}")
     if trip.get("lastAlertWhy"):
