@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import gsap from "gsap";
 import {
   AlertTriangle,
   ArrowRight,
@@ -47,6 +48,7 @@ import {
 } from "./auth";
 import JourneyMap from "./JourneyMap";
 import HeroViaduct from "./HeroViaduct";
+import ThemeLoader from "./ThemeLoader";
 import {
   computeJourneyGap,
   dedupeUncertaintyReasons,
@@ -104,6 +106,9 @@ export default function App() {
   const [profileSavedMsg, setProfileSavedMsg] = useState("");
   const pendingDisplayNameRef = useRef("");
   const plannerSectionRef = useRef(null);
+  const appRootRef = useRef(null);
+  const isTestEnv = typeof import.meta !== "undefined" && import.meta.env?.MODE === "test";
+  const [bootLoading, setBootLoading] = useState(!isTestEnv);
 
   const [apiOk, setApiOk] = useState(null);
   const [mode, setMode] = useState("live"); // "live" | "demo"
@@ -816,8 +821,78 @@ export default function App() {
   const paceMult = pace === "easy" ? 0.75 : pace === "slow" ? 1.5 : 1.0;
   const estMct = Math.round(mctBase * paceMult);
 
+  useEffect(() => {
+    if (!bootLoading) return;
+    const t = setTimeout(() => setBootLoading(false), 680);
+    return () => clearTimeout(t);
+  }, [bootLoading]);
+
+  // GSAP entrance & mode-switch choreography (respects reduced motion)
+  useEffect(() => {
+    if (!appRootRef.current) return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      return;
+    }
+    const ctx = gsap.context(() => {
+      if (!trip) {
+        gsap.fromTo(
+          ".hero-title",
+          { y: 24, opacity: 0 },
+          { y: 0, opacity: 1, duration: 0.65, ease: "power3.out", overwrite: "auto" }
+        );
+        gsap.fromTo(
+          ".hero-subtitle",
+          { y: 16, opacity: 0 },
+          { y: 0, opacity: 1, duration: 0.55, delay: 0.1, ease: "power3.out", overwrite: "auto" }
+        );
+        gsap.fromTo(
+          ".hero-search-pill",
+          { y: 18, opacity: 0, scale: 0.97 },
+          { y: 0, opacity: 1, scale: 1, duration: 0.6, delay: 0.16, ease: "back.out(1.4)", overwrite: "auto" }
+        );
+        gsap.fromTo(
+          ".partner-logo",
+          { y: 10, opacity: 0 },
+          { y: 0, opacity: 1, duration: 0.45, stagger: 0.06, delay: 0.22, ease: "power2.out", overwrite: "auto" }
+        );
+        gsap.fromTo(
+          ".step-card, .card",
+          { y: 20, opacity: 0 },
+          { y: 0, opacity: 1, duration: 0.52, stagger: 0.08, delay: 0.18, ease: "power3.out", overwrite: "auto" }
+        );
+      } else {
+        gsap.fromTo(
+          ".risk-banner",
+          { y: -10, opacity: 0, scale: 0.98 },
+          { y: 0, opacity: 1, scale: 1, duration: 0.45, ease: "power3.out", overwrite: "auto" }
+        );
+        gsap.fromTo(
+          ".left-panel .compact-card",
+          { x: -16, opacity: 0 },
+          { x: 0, opacity: 1, duration: 0.42, stagger: 0.055, ease: "power2.out", overwrite: "auto" }
+        );
+      }
+    }, appRootRef);
+    return () => ctx.revert();
+  }, [mode, Boolean(trip)]);
+
   return (
-    <div>
+    <div ref={appRootRef}>
+      <ThemeLoader
+        visible={bootLoading || loading}
+        label={
+          loading
+            ? mode === "demo"
+              ? "Launching Fog Scenario..."
+              : "Analyzing Live Trains & Route Fog..."
+            : "Preparing Fog Mode..."
+        }
+        sublabel={
+          loading
+            ? "Calculating two-train connection probability & Open-Meteo visibility"
+            : "Indian Railways connection protection · Winter fog intelligence"
+        }
+      />
       <header className="topbar">
         <div className="topbar-left">
           <div
@@ -1145,7 +1220,11 @@ export default function App() {
                     aria-label="Search train routes"
                     disabled={loadingT1 || loadingT2}
                   >
-                    <Search size={18} aria-hidden="true" />
+                    {loadingT1 || loadingT2 ? (
+                      <span className="fm-spinner fm-spinner-light" aria-hidden="true" />
+                    ) : (
+                      <Search size={18} aria-hidden="true" />
+                    )}
                   </button>
                 </form>
               ) : (
@@ -1389,14 +1468,19 @@ export default function App() {
                       required
                     />
                   </label>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => loadTrain1()}
-                    disabled={loadingT1}
-                  >
-                    <Search size={15} /> {loadingT1 ? "Loading Route..." : "Load Route"}
-                  </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => loadTrain1()}
+                      disabled={loadingT1}
+                    >
+                      {loadingT1 ? (
+                        <span className="fm-spinner fm-spinner-light" aria-hidden="true" />
+                      ) : (
+                        <Search size={15} />
+                      )}{" "}
+                      {loadingT1 ? "Loading Route..." : "Load Route"}
+                    </button>
                 </div>
 
                 {train1Data && (
@@ -1508,7 +1592,12 @@ export default function App() {
                     onClick={() => loadTrain2()}
                     disabled={loadingT2 || !interchangeStn}
                   >
-                    <Search size={15} /> {loadingT2 ? "Loading Route..." : "Load Route"}
+                    {loadingT2 ? (
+                      <span className="fm-spinner fm-spinner-light" aria-hidden="true" />
+                    ) : (
+                      <Search size={15} />
+                    )}{" "}
+                    {loadingT2 ? "Loading Route..." : "Load Route"}
                   </button>
                 </div>
 
