@@ -3719,14 +3719,30 @@ body.dark-theme {
    4-CHAPTER ARTISTIC STORYBOARD + ZERO-OVERLAY MAP + DOCKED LEFT CONTROLS
    ========================================================================== */
 
+.dash-page {
+  max-width: 1440px;
+  padding: 18px 24px 72px;
+}
+
 .dash-hero-stage {
-  grid-template-columns: 420px minmax(0, 1fr);
-  gap: 22px;
-  align-items: start;
+  grid-template-columns: 390px minmax(0, 1fr);
+  gap: 20px;
+  align-items: stretch;
+  margin-bottom: 24px;
 }
 
 .dash-hero-left {
   gap: 12px;
+  justify-content: space-between;
+}
+
+.dash-map-frame.dash-map-large {
+  height: auto;
+  min-height: 600px;
+}
+
+.dash-viaduct-bg {
+  height: 48px;
 }
 
 .dash-left-train {
@@ -4110,6 +4126,11 @@ body.dark-theme {
     grid-template-columns: 1fr;
   }
 
+  .dash-map-frame.dash-map-large {
+    height: 440px;
+    min-height: 440px;
+  }
+
   .dash-chapter-card {
     padding: 18px 16px;
     border-radius: 20px;
@@ -4117,6 +4138,11 @@ body.dark-theme {
 }
 
 @media (max-width: 680px) {
+  .dash-map-frame.dash-map-large {
+    height: 370px;
+    min-height: 370px;
+  }
+
   .dash-chapter-card {
     padding: 15px 13px;
     border-radius: 18px;

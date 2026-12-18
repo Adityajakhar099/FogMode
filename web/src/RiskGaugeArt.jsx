@@ -73,21 +73,14 @@ export function MiniViaductBackdrop() {
   return (
     <svg
       className="dash-viaduct-bg"
-      viewBox="0 0 420 72"
+      viewBox="0 0 420 52"
       preserveAspectRatio="xMidYMax slice"
       aria-hidden="true"
     >
-      <circle cx="348" cy="36" r="24" fill="#f99eb9" opacity="0.24" />
-      <polygon points="0,58 58,20 118,58" fill="currentColor" opacity="0.08" />
-      <polygon points="82,58 164,12 246,58" fill="currentColor" opacity="0.11" />
-      <polygon points="220,58 292,22 368,58" fill="currentColor" opacity="0.09" />
-      <polygon points="330,58 390,16 435,58" fill="currentColor" opacity="0.1" />
-      <path
-        d="M0,52 H420 V72 H408 V64 A16,16 0 0,0 376,64 V72 H362 V64 A16,16 0 0,0 330,64 V72 H316 V64 A16,16 0 0,0 284,64 V72 H270 V64 A16,16 0 0,0 238,64 V72 H224 V64 A16,16 0 0,0 192,64 V72 H178 V64 A16,16 0 0,0 146,64 V72 H132 V64 A16,16 0 0,0 100,64 V72 H86 V64 A16,16 0 0,0 54,64 V72 H40 V64 A16,16 0 0,0 8,64 V72 H0 Z"
-        fill="currentColor"
-        opacity="0.13"
-      />
-      <rect x="0" y="51" width="420" height="2" fill="#f22c66" opacity="0.45" />
+      <circle cx="366" cy="28" r="22" fill="#f99eb9" opacity="0.16" />
+      <polygon points="0,52 64,22 132,52" fill="currentColor" opacity="0.045" />
+      <polygon points="94,52 178,16 262,52" fill="currentColor" opacity="0.06" />
+      <polygon points="228,52 308,24 388,52" fill="currentColor" opacity="0.05" />
     </svg>
   );
 }
