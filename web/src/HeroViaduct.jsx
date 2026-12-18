@@ -10,10 +10,9 @@ import gsap from "gsap";
  * - Sunrise -> Sunset -> Moonrise cycle drives Light <-> Dark theme smoothly
  *   WITHOUT restarting the timeline on state updates.
  */
-export default function HeroViaduct({ themeMode = "auto", isDark = false, onAutoThemeChange }) {
+export default function HeroViaduct({ isDark = false }) {
   const wrapRef = useRef(null);
-  const onThemeRef = useRef(onAutoThemeChange);
-  onThemeRef.current = onAutoThemeChange;
+  const hasMountedThemeRef = useRef(false);
 
   // 1) Continuous 2-way opposite-direction train loop (runs once, never interrupted by theme changes)
   useEffect(() => {
@@ -110,64 +109,65 @@ export default function HeroViaduct({ themeMode = "auto", isDark = false, onAuto
     return () => ctx.revert();
   }, []);
 
-  // 2) Sunrise / Sunset cycle — ONLY depends on `themeMode` (NEVER on `isDark`, preventing restart glitch!)
+  // 2) Sunrise / Sunset animation — ONLY runs when the user toggles Light <-> Dark theme
   useEffect(() => {
-    if (!wrapRef.current) return;
+    const el = wrapRef.current;
+    if (!el) return;
     const reduced =
       typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const instant = !hasMountedThemeRef.current || reduced;
+    hasMountedThemeRef.current = true;
 
-    const ctx = gsap.context(() => {
-      if (themeMode === "light") {
-        onThemeRef.current?.(false);
-        gsap.to(".hero-sun", { y: 0, opacity: 1, scale: 1, duration: reduced ? 0.01 : 0.9, ease: "power2.out" });
-        gsap.to(".hero-moon", { y: 165, opacity: 0, duration: reduced ? 0.01 : 0.9, ease: "power2.in" });
-        gsap.to(".hero-stars-layer", { opacity: 0, duration: reduced ? 0.01 : 0.7 });
-        return;
-      }
+    const sun = el.querySelector(".hero-sun");
+    const moon = el.querySelector(".hero-moon");
+    const stars = el.querySelector(".hero-stars-layer");
+    gsap.killTweensOf([sun, moon, stars]);
 
-      if (themeMode === "dark") {
-        onThemeRef.current?.(true);
-        gsap.to(".hero-sun", { y: 165, opacity: 0, scale: 0.85, duration: reduced ? 0.01 : 0.9, ease: "power2.in" });
-        gsap.to(".hero-moon", { y: 0, opacity: 1, duration: reduced ? 0.01 : 0.9, ease: "power2.out" });
-        gsap.to(".hero-stars-layer", { opacity: 0.95, duration: reduced ? 0.01 : 0.8 });
-        return;
-      }
-
-      if (reduced) {
-        onThemeRef.current?.(false);
-        gsap.set(".hero-sun", { y: 0, opacity: 1, scale: 1 });
-        gsap.set(".hero-moon", { y: 165, opacity: 0 });
-        gsap.set(".hero-stars-layer", { opacity: 0 });
-        return;
-      }
-
-      // Smooth continuous Auto Sunrise -> Day -> Sunset -> Night -> Sunrise loop (20s full cycle)
-      gsap.set(".hero-sun", { y: 0, opacity: 1, scale: 1, transformOrigin: "center center" });
-      gsap.set(".hero-moon", { y: 165, opacity: 0 });
-      gsap.set(".hero-stars-layer", { opacity: 0 });
-
-      const skyTl = gsap.timeline({ repeat: -1 });
-
-      // Morning / Day (Light theme ~5.6s)
-      skyTl
-        .call(() => onThemeRef.current?.(false))
-        .to(".hero-sun", { scale: 1.05, duration: 2.8, yoyo: true, repeat: 1, ease: "sine.inOut" })
-        // Sunset: blush sun glides smoothly below the mountains -> Night (Dark theme)
-        .to(".hero-sun", { y: 165, opacity: 0, scale: 0.86, duration: 2.5, ease: "power2.inOut" })
-        .call(() => onThemeRef.current?.(true), null, "-=1.35")
-        .to(".hero-moon", { y: 0, opacity: 1, duration: 2.3, ease: "power2.out" }, "-=1.2")
-        .to(".hero-stars-layer", { opacity: 0.95, duration: 1.8, ease: "power1.out" }, "-=1.6")
-        // Peaceful Winter Night (Dark theme ~5.6s)
-        .to(".hero-moon", { y: -7, duration: 2.8, yoyo: true, repeat: 1, ease: "sine.inOut" })
-        // Sunrise: moon & stars recede -> blush sun rises back up -> Day (Light theme)
-        .to(".hero-stars-layer", { opacity: 0, duration: 1.5, ease: "power1.in" })
-        .to(".hero-moon", { y: 165, opacity: 0, duration: 2.1, ease: "power2.in" }, "<")
-        .call(() => onThemeRef.current?.(false), null, "-=1.1")
-        .to(".hero-sun", { y: 0, opacity: 1, scale: 1, duration: 2.5, ease: "power2.out" }, "-=1.3");
-    }, wrapRef);
-
-    return () => ctx.revert();
-  }, [themeMode]);
+    if (isDark) {
+      // User switched to Dark: Sunset -> Moon & Stars rise
+      gsap.to(sun, {
+        y: 165,
+        opacity: 0,
+        scale: 0.85,
+        transformOrigin: "center center",
+        duration: instant ? 0 : 1.15,
+        ease: "power2.inOut"
+      });
+      gsap.to(moon, {
+        y: 0,
+        opacity: 1,
+        duration: instant ? 0 : 1.15,
+        delay: instant ? 0 : 0.2,
+        ease: "power2.out"
+      });
+      gsap.to(stars, {
+        opacity: 0.95,
+        duration: instant ? 0 : 1.0,
+        delay: instant ? 0 : 0.25
+      });
+    } else {
+      // User switched to Light: Moon & Stars recede -> Sunrise
+      gsap.to(stars, {
+        opacity: 0,
+        duration: instant ? 0 : 0.7
+      });
+      gsap.to(moon, {
+        y: 165,
+        opacity: 0,
+        duration: instant ? 0 : 1.0,
+        ease: "power2.in"
+      });
+      gsap.to(sun, {
+        y: 0,
+        opacity: 1,
+        scale: 1,
+        transformOrigin: "center center",
+        duration: instant ? 0 : 1.15,
+        delay: instant ? 0 : 0.15,
+        ease: "power2.out"
+      });
+    }
+  }, [isDark]);
 
   return (
     <div className={`hero-art-wrap ${isDark ? "night-scene" : "day-scene"}`} ref={wrapRef} aria-hidden="true">

@@ -111,23 +111,10 @@ export default function App() {
   const appRootRef = useRef(null);
   const isTestEnv = typeof import.meta !== "undefined" && import.meta.env?.MODE === "test";
   const [bootLoading, setBootLoading] = useState(!isTestEnv);
-  // Living sunrise/sunset theme cycle: "auto" (follows HeroViaduct sun/moon), "light", or "dark"
-  const [themeMode, setThemeMode] = useState("auto");
+  // User-controlled Light / Dark theme (triggers sunset/sunrise animation in HeroViaduct)
   const [isDark, setIsDark] = useState(false);
 
-  const cycleThemeMode = () => {
-    setThemeMode((prev) => {
-      if (prev === "auto") {
-        setIsDark(false);
-        return "light";
-      }
-      if (prev === "light") {
-        setIsDark(true);
-        return "dark";
-      }
-      return "auto";
-    });
-  };
+  const toggleTheme = () => setIsDark((prev) => !prev);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -986,16 +973,16 @@ export default function App() {
           <button
             type="button"
             className="theme-toggle-btn"
-            onClick={cycleThemeMode}
-            title="Click to switch: Auto Sunrise/Sunset → Light → Dark"
-            aria-label={`Theme mode: ${themeMode}`}
+            onClick={toggleTheme}
+            title={isDark ? "Switch to Light Mode (Sunrise)" : "Switch to Dark Mode (Sunset)"}
+            aria-label={isDark ? "Switch to Light theme" : "Switch to Dark theme"}
           >
             {isDark ? (
               <Moon size={13} color="#fde68a" aria-hidden="true" />
             ) : (
               <Sun size={13} color="#f22c66" aria-hidden="true" />
             )}
-            <span>{themeMode === "auto" ? (isDark ? "Auto · Night" : "Auto · Day") : themeMode === "dark" ? "Dark" : "Light"}</span>
+            <span>{isDark ? "Dark" : "Light"}</span>
           </button>
           {apiOk === true && <span className="pill ok">API Connected</span>}
           {apiOk === false && <span className="pill offline">Server Offline</span>}
@@ -1307,13 +1294,7 @@ export default function App() {
               </div>
             </div>
 
-            <HeroViaduct
-              themeMode={themeMode}
-              isDark={isDark}
-              onAutoThemeChange={(nextDark) => {
-                if (themeMode === "auto") setIsDark(Boolean(nextDark));
-              }}
-            />
+            <HeroViaduct isDark={isDark} />
           </section>
 
           {/* CAPABILITY / PARTNER STRIP */}
