@@ -5,6 +5,8 @@ import {
   Bell,
   Clock,
   CloudFog,
+  Eye,
+  EyeOff,
   FastForward,
   History,
   LogOut,
@@ -85,6 +87,9 @@ export default function App() {
   const [authName, setAuthName] = useState("");
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
+  const [authConfirmPassword, setAuthConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [authCode, setAuthCode] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [authNotice, setAuthNotice] = useState("");
@@ -623,12 +628,21 @@ export default function App() {
         localStorage.removeItem(CACHE_KEY);
         setSession(s);
         setAuthPassword("");
+        setShowPassword(false);
       } else if (authView === "signup") {
+        if (authPassword !== authConfirmPassword) {
+          setError("Passwords do not match. Please re-enter the same password.");
+          setAuthBusy(false);
+          return;
+        }
         await signUp(authEmail, authPassword);
         if (authName.trim()) {
           pendingDisplayNameRef.current = authName.trim();
         }
         setAuthPassword("");
+        setAuthConfirmPassword("");
+        setShowPassword(false);
+        setShowConfirmPassword(false);
         setAuthView("confirm");
         setAuthNotice("Account created. Check your email for the verification code.");
       } else if (authView === "confirm") {
@@ -905,18 +919,66 @@ export default function App() {
                 />
               </label>
               {authView !== "confirm" && (
-                <label className="auth-field">
-                  Password
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    autoComplete={authView === "signin" ? "current-password" : "new-password"}
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                    placeholder="At least 8 chars, upper, lower & number"
-                  />
-                </label>
+                <div className="auth-field auth-field-group">
+                  <label htmlFor="auth-password">Password</label>
+                  <div className="password-input-wrap">
+                    <input
+                      id="auth-password"
+                      type={showPassword ? "text" : "password"}
+                      required
+                      minLength={8}
+                      autoComplete={authView === "signin" ? "current-password" : "new-password"}
+                      value={authPassword}
+                      onChange={(e) => setAuthPassword(e.target.value)}
+                      placeholder="At least 8 chars, upper, lower & number"
+                    />
+                    <button
+                      type="button"
+                      className="password-eye-btn"
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      title={showPassword ? "Hide password" : "Show password"}
+                      onClick={() => setShowPassword((v) => !v)}
+                    >
+                      {showPassword ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {authView === "signup" && (
+                <div className="auth-field auth-field-group">
+                  <label htmlFor="auth-confirm-password">Confirm Password</label>
+                  <div className="password-input-wrap">
+                    <input
+                      id="auth-confirm-password"
+                      type={showConfirmPassword ? "text" : "password"}
+                      required
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={authConfirmPassword}
+                      onChange={(e) => setAuthConfirmPassword(e.target.value)}
+                      placeholder="Re-enter your password"
+                    />
+                    <button
+                      type="button"
+                      className="password-eye-btn"
+                      aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                      title={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                      onClick={() => setShowConfirmPassword((v) => !v)}
+                    >
+                      {showConfirmPassword ? (
+                        <EyeOff size={17} aria-hidden="true" />
+                      ) : (
+                        <Eye size={17} aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                  {authConfirmPassword && authPassword !== authConfirmPassword && (
+                    <span className="field-error-hint">Passwords do not match</span>
+                  )}
+                  {authConfirmPassword && authPassword === authConfirmPassword && (
+                    <span className="field-ok-hint">Passwords match</span>
+                  )}
+                </div>
               )}
               {authView === "confirm" && (
                 <label className="auth-field">
@@ -942,12 +1004,32 @@ export default function App() {
                         : "Confirm Email"}
                 </button>
                 {authView === "signin" && (
-                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { setAuthView("signup"); setError(""); }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => {
+                      setAuthView("signup");
+                      setAuthConfirmPassword("");
+                      setShowPassword(false);
+                      setShowConfirmPassword(false);
+                      setError("");
+                    }}
+                  >
                     Need an account? Sign up
                   </button>
                 )}
                 {authView !== "signin" && (
-                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { setAuthView("signin"); setError(""); }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => {
+                      setAuthView("signin");
+                      setAuthConfirmPassword("");
+                      setShowPassword(false);
+                      setShowConfirmPassword(false);
+                      setError("");
+                    }}
+                  >
                     Back to sign in
                   </button>
                 )}

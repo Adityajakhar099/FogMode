@@ -1027,3 +1027,58 @@ details.diag-box summary {
 .hotel-item:last-of-type {
   border-bottom: none;
 }
+
+.auth-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.password-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.password-input-wrap input {
+  width: 100%;
+  padding-right: 40px;
+}
+
+.password-eye-btn {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.password-eye-btn:hover {
+  color: var(--navy);
+  background: #f1f5f9;
+}
+
+.field-error-hint {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--critical);
+  margin-top: 2px;
+}
+
+.field-ok-hint {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--safe);
+  margin-top: 2px;
+}

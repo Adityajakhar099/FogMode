@@ -206,10 +206,35 @@ describe("App — Authentication & Session Isolation", () => {
     render(<App />);
     expect(screen.getByText("Sign in to Fog Mode")).toBeInTheDocument();
 
-    // Sign up -> Confirm -> Sign in
+    // Sign up -> Password eye toggle + mismatch check -> Confirm -> Sign in
     await user.click(screen.getByRole("button", { name: /need an account\? sign up/i }));
     await user.type(screen.getByLabelText(/email/i), "alice@example.com");
-    await user.type(screen.getByLabelText(/password/i), "StrongPass1");
+    const pwInput = screen.getByLabelText("Password");
+    const confirmPwInput = screen.getByLabelText("Confirm Password");
+
+    // Eye button toggles visibility
+    expect(pwInput).toHaveAttribute("type", "password");
+    await user.click(screen.getByRole("button", { name: /^show password$/i }));
+    expect(pwInput).toHaveAttribute("type", "text");
+    await user.click(screen.getByRole("button", { name: /^hide password$/i }));
+    expect(pwInput).toHaveAttribute("type", "password");
+
+    expect(confirmPwInput).toHaveAttribute("type", "password");
+    await user.click(screen.getByRole("button", { name: /show confirm password/i }));
+    expect(confirmPwInput).toHaveAttribute("type", "text");
+    await user.click(screen.getByRole("button", { name: /hide confirm password/i }));
+    expect(confirmPwInput).toHaveAttribute("type", "password");
+
+    // Mismatched confirm password is rejected client-side
+    await user.type(pwInput, "StrongPass1");
+    await user.type(confirmPwInput, "DifferentPass1");
+    await user.click(screen.getByRole("button", { name: /create account/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/passwords do not match/i);
+    expect(authMock.signUp).not.toHaveBeenCalled();
+
+    // Matching confirm password proceeds to verification
+    await user.clear(confirmPwInput);
+    await user.type(confirmPwInput, "StrongPass1");
     await user.click(screen.getByRole("button", { name: /create account/i }));
     expect(await screen.findByText(/verify your email/i)).toBeInTheDocument();
 
@@ -217,7 +242,7 @@ describe("App — Authentication & Session Isolation", () => {
     await user.click(screen.getByRole("button", { name: /confirm email/i }));
     expect(await screen.findByText(/email verified/i)).toBeInTheDocument();
 
-    await user.type(screen.getByLabelText(/password/i), "StrongPass1");
+    await user.type(screen.getByLabelText("Password"), "StrongPass1");
     await user.click(screen.getByRole("button", { name: /^sign in$/i }));
 
     // Active saved trip shown; ended trip filtered out
@@ -233,7 +258,7 @@ describe("App — Authentication & Session Isolation", () => {
     apiMock.listTrips.mockResolvedValueOnce({ trips: [] });
     await user.clear(screen.getByLabelText(/email/i));
     await user.type(screen.getByLabelText(/email/i), "bob@example.com");
-    await user.type(screen.getByLabelText(/password/i), "BobPass123");
+    await user.type(screen.getByLabelText("Password"), "BobPass123");
     await user.click(screen.getByRole("button", { name: /^sign in$/i }));
     expect(await screen.findByLabelText(/alert email/i)).toHaveValue("bob@example.com");
   });
@@ -248,7 +273,7 @@ describe("App — Authentication & Session Isolation", () => {
     expect(await screen.findByText("Server Offline")).toBeInTheDocument();
 
     await user.type(screen.getByLabelText(/email/i), "bad@example.com");
-    await user.type(screen.getByLabelText(/password/i), "WrongPass1");
+    await user.type(screen.getByLabelText("Password"), "WrongPass1");
     await user.click(screen.getByRole("button", { name: /^sign in$/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Incorrect username or password");
   });
