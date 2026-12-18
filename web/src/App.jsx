@@ -28,7 +28,17 @@ import {
   XAxis,
   YAxis
 } from "recharts";
-import { api } from "./api";
+import { api, setAuthHandlers } from "./api";
+import {
+  clearSession,
+  confirmSignUp,
+  getValidAccessToken,
+  isAuthConfigured,
+  loadSession,
+  signIn,
+  signOut,
+  signUp
+} from "./auth";
 import JourneyMap from "./JourneyMap";
 import {
   computeJourneyGap,
@@ -36,10 +46,15 @@ import {
   fmtCachedTime,
   fmtClock,
   fmtMinutes,
-  formatUncertaintyReason,
-  STATE_META,
   formatConnectingDelay,
-  isSimulatedTrip
+  formatDisruptionReason,
+  formatMarginBadge,
+  formatOptionVerification,
+  formatTrainDataStatus,
+  formatUncertaintyReason,
+  isDemoOption,
+  isSimulatedTrip,
+  STATE_META
 } from "./helpers";
 
 const CACHE_KEY = "fogmode_last_trip_v2";
@@ -56,6 +71,17 @@ function fmtLiveDelay(d) {
 }
 
 export default function App() {
+  // Authentication state (Cognito public client; tokens kept in sessionStorage only)
+  const authConfigured = isAuthConfigured();
+  const [session, setSession] = useState(() => (authConfigured ? loadSession() : null));
+  const [authView, setAuthView] = useState("signin"); // "signin" | "signup" | "confirm"
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authCode, setAuthCode] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authNotice, setAuthNotice] = useState("");
+  const [savedTrips, setSavedTrips] = useState([]);
+
   const [apiOk, setApiOk] = useState(null);
   const [mode, setMode] = useState("live"); // "live" | "demo"
   const [scenarios, setScenarios] = useState([]);
@@ -113,6 +139,25 @@ export default function App() {
 
   const autoRef = useRef(null);
 
+  // Register auth token provider & 401 handler BEFORE mount/polling effects fire requests
+  useEffect(() => {
+    setAuthHandlers({
+      getToken: async () => (authConfigured ? getValidAccessToken() : null),
+      onUnauthorized: () => {
+        if (!authConfigured) return;
+        clearSession();
+        setSession(null);
+        setAutoPlay(false);
+        setTripId(null);
+        setData(null);
+        setSavedTrips([]);
+        localStorage.removeItem(CACHE_KEY);
+        setError("Your session has expired or is unauthorized. Please sign in again.");
+      }
+    });
+    return () => setAuthHandlers({});
+  }, [authConfigured]);
+
   useEffect(() => {
     api.health().then(() => setApiOk(true)).catch(() => setApiOk(false));
     api
@@ -123,13 +168,22 @@ export default function App() {
       })
       .catch(() => {});
 
-    try {
-      const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
-      if (cached?.trip?.tripId && cached.trip.status === "ACTIVE") {
-        setTripId(cached.trip.tripId);
-        setData(cached);
-      }
-    } catch {}
+    if (!authConfigured || session) {
+      try {
+        const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+        const ownerOk =
+          !authConfigured ||
+          !cached?.trip?.userId ||
+          !session?.sub ||
+          cached.trip.userId === session.sub;
+        if (cached?.trip?.tripId && cached.trip.status === "ACTIVE" && ownerOk) {
+          setTripId(cached.trip.tripId);
+          setData(cached);
+        } else if (cached && !ownerOk) {
+          localStorage.removeItem(CACHE_KEY);
+        }
+      } catch {}
+    }
   }, []);
 
   // Derived halts for Step 1 & Step 2
@@ -226,14 +280,14 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!tripId) return;
+    if (!tripId || (authConfigured && !session)) return;
     refreshTrip(tripId);
     const h = setInterval(() => refreshTrip(tripId), 20000);
     return () => clearInterval(h);
-  }, [tripId]);
+  }, [tripId, authConfigured, session]);
 
   useEffect(() => {
-    if (!autoPlay || !tripId) {
+    if (!autoPlay || !tripId || (authConfigured && !session)) {
       clearInterval(autoRef.current);
       return;
     }
@@ -247,7 +301,7 @@ export default function App() {
       }
     }, 1400);
     return () => clearInterval(autoRef.current);
-  }, [autoPlay, tripId]);
+  }, [autoPlay, tripId, authConfigured, session]);
 
   const handleStartLiveTrip = async (e) => {
     e.preventDefault();
@@ -386,6 +440,62 @@ export default function App() {
     }
   };
 
+  // Pre-fill alert email from authenticated account & fetch user's saved trips
+  useEffect(() => {
+    if (session?.email) {
+      setEmail((prev) => prev || session.email);
+      setDemoForm((prev) => (prev.email ? prev : { ...prev, email: session.email }));
+    }
+    if (authConfigured && session && !tripId) {
+      api
+        .listTrips()
+        .then((res) => setSavedTrips(res.trips || []))
+        .catch(() => {});
+    }
+  }, [authConfigured, session, tripId]);
+
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    setError("");
+    setAuthNotice("");
+    setAuthBusy(true);
+    try {
+      if (authView === "signin") {
+        const s = await signIn(authEmail, authPassword);
+        localStorage.removeItem(CACHE_KEY);
+        setSession(s);
+        setAuthPassword("");
+      } else if (authView === "signup") {
+        await signUp(authEmail, authPassword);
+        setAuthPassword("");
+        setAuthView("confirm");
+        setAuthNotice("Account created. Check your email for the verification code.");
+      } else if (authView === "confirm") {
+        await confirmSignUp(authEmail, authCode);
+        setAuthCode("");
+        setAuthView("signin");
+        setAuthNotice("Email verified. You can now sign in.");
+      }
+    } catch (err) {
+      setError(err?.message || "Authentication failed.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAutoPlay(false);
+    await signOut();
+    setSession(null);
+    setTripId(null);
+    setData(null);
+    setSavedTrips([]);
+    setExplanation(null);
+    setSubStatus(null);
+    setOfflineMode(false);
+    localStorage.removeItem(CACHE_KEY);
+  };
+
   const trip = data?.trip;
   const snapshots = data?.snapshots || [];
   const alerts = data?.alerts || [];
@@ -413,7 +523,7 @@ export default function App() {
           </div>
         </div>
         <div className="topbar-right">
-          {!trip && (
+          {!trip && (!authConfigured || Boolean(session)) && (
             <div className="mode-switch" role="tablist" aria-label="Tracking Mode">
               <button
                 type="button"
@@ -437,27 +547,154 @@ export default function App() {
               </button>
             </div>
           )}
-          {apiOk === true && <span className="pill ok">Live Connected</span>}
+          {apiOk === true && <span className="pill ok">API Connected</span>}
           {apiOk === false && <span className="pill offline">Server Offline</span>}
           {offlineMode && (
             <span className="pill offline">
-              <WifiOff size={13} /> Cached {fmtCachedTime(data?.cachedAt)}
+              <WifiOff size={13} aria-hidden="true" /> Cached {fmtCachedTime(data?.cachedAt)}
             </span>
           )}
+          {session?.email && (
+            <>
+              <span className="pill">{session.email}</span>
+              <button type="button" className="btn btn-outline btn-sm" onClick={handleSignOut}>
+                Sign Out
+              </button>
+            </>
+          )}
           {trip && (
-            <button className="end-journey-btn" onClick={handleStopTrip}>
-              <LogOut size={14} /> End Journey
+            <button type="button" className="end-journey-btn" onClick={handleStopTrip}>
+              <LogOut size={14} aria-hidden="true" /> End Journey
             </button>
           )}
         </div>
       </header>
 
-      {!trip ? (
+      {authConfigured && !session ? (
         <main className="container">
           {error && (
             <div className="error-box" role="alert">
               {error}
             </div>
+          )}
+          {authNotice && (
+            <div className="demo-bar" role="status">
+              <span style={{ fontSize: "0.86rem" }}>{authNotice}</span>
+            </div>
+          )}
+          <section className="auth-card">
+            <h2>
+              <ShieldCheck size={20} color="#0B57D0" aria-hidden="true" />{" "}
+              {authView === "signin"
+                ? "Sign in to Fog Mode"
+                : authView === "signup"
+                  ? "Create a Fog Mode Account"
+                  : "Verify Your Email"}
+            </h2>
+            <p className="muted" style={{ marginTop: 0 }}>
+              {authView === "confirm"
+                ? "Enter the confirmation code sent by Amazon Cognito."
+                : "Sign in to track your personal two-train journeys and receive SNS delay alerts."}
+            </p>
+            <form onSubmit={handleAuthSubmit}>
+              <label className="auth-field">
+                Email
+                <input
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="you@example.com"
+                />
+              </label>
+              {authView !== "confirm" && (
+                <label className="auth-field">
+                  Password
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    autoComplete={authView === "signin" ? "current-password" : "new-password"}
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    placeholder="At least 8 chars, upper, lower & number"
+                  />
+                </label>
+              )}
+              {authView === "confirm" && (
+                <label className="auth-field">
+                  Verification Code
+                  <input
+                    type="text"
+                    required
+                    inputMode="numeric"
+                    value={authCode}
+                    onChange={(e) => setAuthCode(e.target.value)}
+                    placeholder="6-digit code"
+                  />
+                </label>
+              )}
+              <div style={{ marginTop: 14, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <button type="submit" className="btn btn-primary" disabled={authBusy}>
+                  {authBusy
+                    ? "Please wait..."
+                    : authView === "signin"
+                      ? "Sign In"
+                      : authView === "signup"
+                        ? "Create Account"
+                        : "Confirm Email"}
+                </button>
+                {authView === "signin" && (
+                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { setAuthView("signup"); setError(""); }}>
+                    Need an account? Sign up
+                  </button>
+                )}
+                {authView !== "signin" && (
+                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { setAuthView("signin"); setError(""); }}>
+                    Back to sign in
+                  </button>
+                )}
+              </div>
+            </form>
+            <p className="muted" style={{ fontSize: "0.75rem", marginTop: 14, marginBottom: 0 }}>
+              Session tokens are kept in browser session storage only and cleared when you sign out or close this tab.
+            </p>
+          </section>
+        </main>
+      ) : !trip ? (
+        <main className="container">
+          {!authConfigured && (
+            <div className="demo-bar" role="status">
+              <span style={{ fontSize: "0.82rem" }}>
+                <strong>Local/unconfigured auth mode:</strong> <code>VITE_COGNITO_CLIENT_ID</code> is not set in this build.
+                Protected API endpoints require Cognito authentication in production.
+              </span>
+            </div>
+          )}
+          {error && (
+            <div className="error-box" role="alert">
+              {error}
+            </div>
+          )}
+          {savedTrips.filter((st) => st.status === "ACTIVE").length > 0 && (
+            <section className="step-card" style={{ marginBottom: 14 }}>
+              <h3 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>Your Active Journeys</h3>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {savedTrips
+                  .filter((st) => st.status === "ACTIVE")
+                  .map((st) => (
+                    <button
+                      type="button"
+                      key={st.tripId}
+                      className="btn btn-outline btn-sm"
+                      onClick={() => setTripId(st.tripId)}
+                    >
+                      {st.leg1?.train} → {st.transferStn} → {st.leg2?.train} ({st.state || "UNKNOWN"})
+                    </button>
+                  ))}
+              </div>
+            </section>
           )}
           {mode === "live" ? (
             <form onSubmit={handleStartLiveTrip}>
@@ -827,46 +1064,70 @@ export default function App() {
             )}
 
             {/* COMPACT HERO RISK CARD */}
-            <div className={`risk-banner risk-${trip.state || "UNKNOWN"}`} style={{ padding: "14px 16px", marginBottom: 12 }}>
-              <div style={{ width: "100%" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <span className="risk-state">{stateMeta?.label || trip.state}</span>
-                  <span className={`badge ${isSim ? "warn" : "live"}`}>
-                    {isSim ? "Demo" : "Live RailRadar"}
-                  </span>
+            {(() => {
+              const rawScore = trip.riskScore ?? trip.lastP;
+              const isDisrupted = trip.state === "DISRUPTED";
+              const scoreRange =
+                Array.isArray(trip.riskScoreRange) && trip.riskScoreRange.length === 2
+                  ? `${Math.round(Number(trip.riskScoreRange[0]) * 100)}–${Math.round(Number(trip.riskScoreRange[1]) * 100)}%`
+                  : null;
+              return (
+                <div className={`risk-banner risk-${trip.state || "UNKNOWN"}`} role="status" aria-live="polite" style={{ padding: "14px 16px", marginBottom: 12 }}>
+                  <div style={{ width: "100%" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <span className="risk-state">{stateMeta?.label || trip.state}</span>
+                      <span className={`badge ${isSim ? "warn" : "live"}`}>
+                        {isSim ? "Demo — not live" : "Live RailRadar"}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "baseline", gap: 10, margin: "4px 0", flexWrap: "wrap" }}>
+                      <span className="risk-pct" style={{ fontSize: isDisrupted ? "1.6rem" : "2.2rem", margin: 0 }}>
+                        {isDisrupted
+                          ? "DISRUPTED"
+                          : rawScore !== null && rawScore !== undefined
+                            ? `${Math.round(Number(rawScore) * 100)}%`
+                            : "N/A"}
+                      </span>
+                      <span style={{ fontSize: "0.78rem", opacity: 0.94 }}>
+                        {isDisrupted
+                          ? formatDisruptionReason(trip.disruptionReason)
+                          : rawScore !== null && rawScore !== undefined
+                            ? `uncalibrated risk score (not a calibrated probability)${scoreRange ? ` · range ${scoreRange}` : ""}`
+                            : "risk score unavailable"}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "0.82rem", opacity: 0.95 }}>
+                      {stateMeta?.summary || "Monitoring your connection automatically."}
+                    </div>
+                    {trip.conditionalOnLeg2Schedule && !isDisrupted && (
+                      <div style={{ fontSize: "0.76rem", opacity: 0.92, marginTop: 4 }}>
+                        Note: Connecting train status is unavailable — assumes scheduled departure.
+                      </div>
+                    )}
+                    <div style={{ fontSize: "0.78rem", opacity: 0.9, marginTop: 6 }}>
+                      <strong>
+                        {trip.leg1?.boardingStn ? `${trip.leg1.boardingStn} → ` : ""}
+                        {trip.transferStn} → {trip.destStn}
+                      </strong>{" "}
+                      · Gap {Math.round(Number(trip.gapMin || 0))}m · Transfer ~{Math.round(Number(trip.mctMin || 0))}m
+                    </div>
+                    <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={handleTick}
+                        disabled={ticking || trip.status === "ENDED"}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" /> {ticking ? "Updating..." : isSim ? "Step +10m" : "Refresh Live"}
+                      </button>
+                      <button type="button" className="end-journey-btn" onClick={handleStopTrip}>
+                        <LogOut size={13} aria-hidden="true" /> End Journey
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <div style={{ display: "flex", alignItems: "baseline", gap: 10, margin: "4px 0" }}>
-                  <span className="risk-pct" style={{ fontSize: "2.2rem", margin: 0 }}>
-                    {trip.lastP !== null && trip.lastP !== undefined
-                      ? `${Math.round(Number(trip.lastP) * 100)}%`
-                      : "—"}
-                  </span>
-                  <span style={{ fontSize: "0.82rem", opacity: 0.92 }}>missed-connection risk</span>
-                </div>
-                <div style={{ fontSize: "0.82rem", opacity: 0.95 }}>
-                  {stateMeta?.summary || "Monitoring your connection automatically."}
-                </div>
-                <div style={{ fontSize: "0.78rem", opacity: 0.9, marginTop: 6 }}>
-                  <strong>
-                    {trip.leg1?.boardingStn ? `${trip.leg1.boardingStn} → ` : ""}
-                    {trip.transferStn} → {trip.destStn}
-                  </strong>{" "}
-                  · Gap {Math.round(Number(trip.gapMin || 0))}m · Transfer ~{Math.round(Number(trip.mctMin || 0))}m
-                </div>
-                <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    className="btn btn-outline btn-sm"
-                    onClick={handleTick}
-                    disabled={ticking || trip.status === "ENDED"}
-                  >
-                    <RefreshCw size={13} /> {ticking ? "Updating..." : isSim ? "Step +10m" : "Refresh Live"}
-                  </button>
-                  <button className="end-journey-btn" onClick={handleStopTrip}>
-                    <LogOut size={13} /> End Journey
-                  </button>
-                </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* TRAIN 1 CARD (click to focus map on live Train 1) */}
             <div className="compact-card clickable-card" onClick={() => focusMap("t1")} title="Click to locate Train 1 on map">
@@ -896,7 +1157,9 @@ export default function App() {
                 <div className="kv">
                   <div className="k">Pred. Delay</div>
                   <div className="v">
-                    {trip.mu != null ? `+${Math.round(Number(trip.mu))}m (±${Math.round(Number(trip.sigma || 0))}m)` : "—"}
+                    {trip.mu != null
+                      ? `${Number(trip.mu) >= 0 ? "+" : ""}${Math.round(Number(trip.mu))}m (${trip.sigma != null ? `±${Math.round(Number(trip.sigma))}m` : "±N/A"})`
+                      : "Unavailable"}
                   </div>
                 </div>
                 <div className="kv">
@@ -907,8 +1170,19 @@ export default function App() {
                 </div>
                 <div className="kv">
                   <div className="k">Freshness</div>
-                  <div className="v">{fmtMinutes(trip.staleMin)} ago</div>
+                  <div className="v">{trip.staleMin != null ? fmtMinutes(trip.staleMin, "min old") : "Unavailable"}</div>
                 </div>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                {(() => {
+                  const st1 = formatTrainDataStatus(trip.leg1Status, trip.leg1DataStatus);
+                  return <span className={`badge ${st1.tone}`}>{st1.label}</span>;
+                })()}
+                {trip.useLiveWeather && trip.weatherIsPartial && trip.weatherCoverageWarning && (
+                  <span className="badge warn">
+                    <AlertTriangle size={11} aria-hidden="true" /> {trip.weatherCoverageWarning}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -953,6 +1227,17 @@ export default function App() {
                   <div className="v">{trip.leg2?.destArr || "See schedule"}</div>
                 </div>
               </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                {(() => {
+                  const st2 = formatTrainDataStatus(trip.leg2Status, trip.leg2DataStatus);
+                  return <span className={`badge ${st2.tone}`}>{st2.label}</span>;
+                })()}
+                {trip.useLiveWeather && trip.weatherLeg2CoverageWarning && (
+                  <span className="badge warn">
+                    <AlertTriangle size={11} aria-hidden="true" /> {trip.weatherLeg2CoverageWarning}
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* BACKUP TRAINS */}
@@ -960,21 +1245,42 @@ export default function App() {
               <h3>
                 <span>Backup Trains ({trip.transferStn} → {trip.destStn})</span>
               </h3>
+              {data?.recommendations?.warnings?.length > 0 && (
+                <div className="muted" style={{ fontSize: "0.72rem", marginBottom: 6 }}>
+                  {data.recommendations.warnings.map((w, i) => (
+                    <div key={i}>• {w}</div>
+                  ))}
+                </div>
+              )}
               {options.length > 0 ? (
-                options.map((opt) => (
-                  <div key={opt.train} className="option-item" style={{ padding: "8px 10px" }}>
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: "0.82rem", color: "#0B1F3A" }}>
-                        {opt.depLabel} · {opt.train} {opt.name}
+                options.map((opt) => {
+                  const demo = isDemoOption(opt);
+                  const ver = formatOptionVerification(opt);
+                  const margin = formatMarginBadge(opt);
+                  return (
+                    <div key={`${opt.train}-${opt.depMin ?? 0}-${opt.dayOffset ?? 0}`} className="option-item" style={{ padding: "8px 10px" }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontWeight: 700, fontSize: "0.82rem", color: "#0B1F3A" }}>
+                          {opt.depLabel} · {opt.train} {opt.name}
+                        </div>
+                        <div className="muted" style={{ fontSize: "0.74rem" }}>
+                          {opt.arrLabel ? `Arr ${opt.arrLabel} · ` : ""}
+                          {demo
+                            ? "Demo timetable — not live"
+                            : opt.source === "railradar-live"
+                              ? "RailRadar schedule"
+                              : opt.kind || "Timetable"}
+                        </div>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                          {demo && <span className="badge warn">Demo</span>}
+                          <span className={`badge ${ver.tone}`}>{ver.label}</span>
+                          {margin && <span className={`badge ${margin.tone}`}>{margin.label}</span>}
+                        </div>
                       </div>
-                      <div className="muted" style={{ fontSize: "0.74rem" }}>
-                        {opt.arrLabel ? `Arr ${opt.arrLabel} · ` : ""}
-                        {opt.isDemo ? "Demo timetable" : "Live RailRadar"}
-                      </div>
+                      <span className="badge">Wait ~{opt.waitMin}m</span>
                     </div>
-                    <span className="badge">Wait ~{opt.waitMin}m</span>
-                  </div>
-                ))
+                  );
+                })
               ) : (
                 <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
                   {data?.recommendations?.explanation || "No backup trains found."}
@@ -986,7 +1292,7 @@ export default function App() {
             <div className="compact-card">
               <h3>
                 <span>
-                  <Bell size={14} color="#FF9900" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  <Bell size={14} color="#FF9900" aria-hidden="true" style={{ verticalAlign: "-2px", marginRight: 5 }} />
                   SNS Alerts Sent ({alerts.length})
                 </span>
               </h3>
@@ -994,7 +1300,8 @@ export default function App() {
                 alerts.map((a, idx) => (
                   <div key={idx} className="alert-item" style={{ padding: "7px 9px" }}>
                     <strong style={{ fontSize: "0.8rem" }}>
-                      {String(a.state).replace("_", " ")} ({a.p != null ? `${Math.round(a.p * 100)}%` : "—"})
+                      {String(a.state).replace("_", " ")} (
+                      {a.p != null ? `uncalibrated ${Math.round(Number(a.p) * 100)}%` : "score N/A"})
                     </strong>
                     <div className="muted" style={{ fontSize: "0.75rem" }}>
                       {a.why}
@@ -1046,16 +1353,16 @@ export default function App() {
             <details className="diag-box" style={{ padding: "10px 12px", marginTop: 0 }}>
               <summary style={{ fontSize: "0.84rem" }}>Risk Trend Chart & Diagnostics</summary>
               <div style={{ marginTop: 10 }}>
-                <div style={{ width: "100%", height: 170 }}>
+                <div style={{ width: "100%", height: 170 }} role="img" aria-label="Line chart of uncalibrated connection-risk score over time">
                   <ResponsiveContainer>
                     <AreaChart data={chartData} margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e9f4" />
                       <XAxis dataKey="time" fontSize={10} />
                       <YAxis domain={[0, 100]} unit="%" fontSize={10} />
-                      <Tooltip formatter={(v) => [`${v}%`, "Risk"]} />
+                      <Tooltip formatter={(v) => [v != null ? `${v}%` : "Unavailable", "Risk score (uncalibrated)"]} />
                       <ReferenceLine y={50} stroke="#c2410c" strokeDasharray="4 4" />
                       <ReferenceLine y={80} stroke="#b91c1c" strokeDasharray="4 4" />
-                      <Area type="monotone" dataKey="pct" stroke="#0B57D0" strokeWidth={2} fill="#dbeafe" fillOpacity={0.7} />
+                      <Area type="monotone" dataKey="pct" connectNulls={false} stroke="#0B57D0" strokeWidth={2} fill="#dbeafe" fillOpacity={0.7} />
                     </AreaChart>
                   </ResponsiveContainer>
                 </div>

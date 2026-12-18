@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from math import isfinite
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
 from boto3.dynamodb.conditions import Key
@@ -29,6 +29,7 @@ from common.fogmode_risk import (
 )
 from common.providers import SCENARIO_DIR
 from common.recommend import RecommendationResult, recommend_services
+from common.sns_filters import ensure_email_subscription, remove_trip_from_email_subscription
 from common.weather import get_corridor_fog, load_stations
 
 ddb = boto3.resource("dynamodb")
@@ -45,8 +46,152 @@ ALERT_TOPIC_ARN = os.environ["ALERT_TOPIC_ARN"]
 IST = timezone(timedelta(hours=5, minutes=30))
 MAX_SNAPSHOTS = 200
 MAX_SNAPSHOT_PAGES = 10
+USER_ID_INDEX = "UserIdIndex"
+RATE_LIMIT_PREFIX = "RATELIMIT#"
+MAX_USER_TRIP_PAGES = 10
+MAX_RAILRADAR_REQ_PER_MIN = 20
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _SCENARIO_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_TRAIN_NO_RE = re.compile(r"^[A-Za-z0-9]{3,10}$")
+_STATION_RE = re.compile(r"^[A-Z0-9]{2,10}$")
+cognito_idp = boto3.client("cognito-idp")
+
+
+def _auth_required() -> bool:
+    return os.environ.get("AUTH_REQUIRED", "true").strip().lower() != "false"
+
+
+def _max_active_trips_per_user() -> int:
+    try:
+        return max(1, int(os.environ.get("MAX_ACTIVE_TRIPS_PER_USER", "5")))
+    except ValueError:
+        return 5
+
+
+def _max_sns_trips_per_email() -> int:
+    try:
+        return max(1, int(os.environ.get("MAX_SNS_TRIPS_PER_EMAIL", "5")))
+    except ValueError:
+        return 5
+
+
+def _get_auth_user(event: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """Extract `(user_id, email)` from API Gateway HTTP API Cognito JWT authorizer claims."""
+    claims = (
+        (event.get("requestContext") or {})
+        .get("authorizer", {})
+        .get("jwt", {})
+        .get("claims")
+    )
+    if not isinstance(claims, dict):
+        return None, None
+    sub = str(claims.get("sub") or "").strip() or None
+    email = str(claims.get("email") or "").strip().lower() or None
+    return sub, email
+
+
+def _extract_bearer_token(event: Dict[str, Any]) -> Optional[str]:
+    headers = event.get("headers") or {}
+    if not isinstance(headers, dict):
+        return None
+    for k, v in headers.items():
+        if str(k).lower() == "authorization" and isinstance(v, str):
+            val = v.strip()
+            if val.lower().startswith("bearer "):
+                tok = val[7:].strip()
+                return tok or None
+    return None
+
+
+def _resolve_cognito_verified_email(access_token: Optional[str]) -> Optional[str]:
+    """Look up verified account email via Cognito GetUser when access token lacks `email` claim."""
+    if not access_token:
+        return None
+    try:
+        res = cognito_idp.get_user(AccessToken=access_token)
+    except (ClientError, Exception):
+        return None
+    attrs = {a.get("Name"): a.get("Value") for a in res.get("UserAttributes", []) if isinstance(a, dict)}
+    email = str(attrs.get("email") or "").strip().lower()
+    if email and str(attrs.get("email_verified", "true")).lower() == "true":
+        return email
+    return None
+
+
+def _query_user_trips(user_id: str) -> List[Dict[str, Any]]:
+    """Query all trips for `user_id` via `UserIdIndex` with bounded pagination."""
+    items: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    last_key = None
+    for _ in range(MAX_USER_TRIP_PAGES):
+        kwargs: Dict[str, Any] = {
+            "IndexName": USER_ID_INDEX,
+            "KeyConditionExpression": Key("userId").eq(user_id),
+            "Limit": 50,
+        }
+        if last_key is not None:
+            kwargs["ExclusiveStartKey"] = last_key
+        page = TRIPS.query(**kwargs)
+        items.extend(
+            row
+            for row in page.get("Items", [])
+            if row.get("recordKind") != "rate_limit" and not str(row.get("tripId", "")).startswith(RATE_LIMIT_PREFIX)
+        )
+        last_key = page.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        sig = json.dumps(_clean(last_key), sort_keys=True)
+        if sig in seen_keys:
+            break
+        seen_keys.add(sig)
+    return items
+
+
+def _is_owner(trip_item: Dict[str, Any], user_id: Optional[str]) -> bool:
+    """Return True if caller is allowed to access `trip_item` (fail-closed when auth required)."""
+    if not _auth_required():
+        return True
+    owner = str(trip_item.get("userId") or "").strip()
+    return bool(user_id and owner and owner == user_id)
+
+
+def _rate_limit_key(user_id: Optional[str], epoch_min: int) -> str:
+    raw = str(user_id or "anonymous").strip() or "anonymous"
+    safe_user = re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+    return f"{RATE_LIMIT_PREFIX}railradar#{safe_user}#{epoch_min}"
+
+
+def _check_railradar_rate_limit(user_id: Optional[str], now_s: Optional[float] = None) -> bool:
+    """Atomic DynamoDB-backed per-user, per-minute rate limit for RailRadar lookups.
+
+    Stores counter rows under `tripId = "RATELIMIT#railradar#{user}#{epochMin}"` without
+    a `userId` attribute so they are excluded from the sparse `UserIdIndex` GSI and
+    expire automatically via `TripsTable` TTL (`expiresAt`). Fails closed on DynamoDB errors.
+    """
+    now = time.time() if now_s is None else float(now_s)
+    epoch_min = int(now // 60)
+    pk = _rate_limit_key(user_id, epoch_min)
+    ttl_epoch = (epoch_min + 2) * 60
+    try:
+        TRIPS.update_item(
+            Key={"tripId": pk},
+            UpdateExpression="SET #ttl = if_not_exists(#ttl, :ttl), #rk = :rk ADD #c :one",
+            ConditionExpression="attribute_not_exists(#c) OR #c < :limit",
+            ExpressionAttributeNames={"#c": "count", "#ttl": "expiresAt", "#rk": "recordKind"},
+            ExpressionAttributeValues={
+                ":one": 1,
+                ":limit": MAX_RAILRADAR_REQ_PER_MIN,
+                ":ttl": ttl_epoch,
+                ":rk": "rate_limit",
+            },
+        )
+        return True
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code == "ConditionalCheckFailedException":
+            return False
+        print(json.dumps({"level": "WARN", "msg": "railradar_rate_limit_ddb_error", "errCode": code}))
+        return False
 
 
 def _dec(obj: Any) -> Any:
@@ -102,9 +247,34 @@ def _parse_hhmm(val: str) -> int:
     return hh * 60 + mm
 
 
-def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
+def _compute_schedule_end_utc(now_utc: datetime, provider: str, leg2_date_str: str, dep_min: int) -> datetime:
+    """Compute bounded EventBridge schedule EndDate in UTC.
+
+    Simulator runs stay at +6h. Live providers extend to scheduled leg-2 departure + 6h
+    buffer so heavily delayed or advance-created journeys are not dropped early, clamped
+    to `[now_utc + 6h, now_utc + 36h]`.
+    """
+    min_end = now_utc + timedelta(hours=6)
+    if provider == "sim":
+        return min_end
+    max_end = now_utc + timedelta(hours=36)
+    try:
+        d = date.fromisoformat(leg2_date_str)
+        dep_ist = datetime(d.year, d.month, d.day, dep_min // 60, dep_min % 60, tzinfo=IST)
+        target = dep_ist.astimezone(timezone.utc) + timedelta(hours=6)
+        return max(min_end, min(max_end, target))
+    except (ValueError, TypeError):
+        return min_end
+
+
+def _create_trip(
+    body: Dict[str, Any],
+    user_id: Optional[str] = None,
+    claim_email: Optional[str] = None,
+    access_token: Optional[str] = None,
+) -> Dict[str, Any]:
     stations = load_stations()
-    trip_id = uuid.uuid4().hex[:10]
+    trip_id = uuid.uuid4().hex
 
     transfer_stn = str(body.get("transferStn", "CNB")).strip().upper()
     dest_stn = str(body.get("destStn", "PRYJ")).strip().upper()
@@ -135,6 +305,14 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     auto_leg1: Dict[str, Any] = {}
     auto_leg2: Dict[str, Any] = {}
     if provider == "railradar":
+        if not _TRAIN_NO_RE.fullmatch(leg1_train) or not _TRAIN_NO_RE.fullmatch(leg2_train):
+            return _resp(400, {"error": "Valid train numbers are required for live tracking (3-10 alphanumeric characters)."})
+        if _auth_required() and user_id:
+            existing_user_trips = _query_user_trips(user_id)
+            if sum(1 for row in existing_user_trips if row.get("status") == "ACTIVE") >= _max_active_trips_per_user():
+                return _resp(429, {"error": "Active trip limit reached. End an existing trip before creating a new one."})
+        if not _check_railradar_rate_limit(user_id):
+            return _resp(429, {"error": "Too many live train requests. Please wait a minute."})
         from common.railradar import fetch_train_schedule
 
         s1 = fetch_train_schedule(leg1_train)
@@ -305,6 +483,19 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
     email = str(body.get("email", "")).strip()
     if email and not _EMAIL_RE.fullmatch(email):
         return _resp(400, {"error": "email must be a valid email address."})
+    if email and _auth_required():
+        verified_email = claim_email
+        if not verified_email and os.environ.get("COGNITO_USER_POOL_ID", "").strip():
+            verified_email = _resolve_cognito_verified_email(access_token)
+            if not verified_email:
+                return _resp(403, {"error": "Unable to verify your authenticated account email for alert subscription."})
+        if verified_email and email.lower() != verified_email:
+            return _resp(403, {"error": "Alert email must match your authenticated account email."})
+    if _auth_required() and user_id:
+        existing_user_trips = _query_user_trips(user_id)
+        active_count = sum(1 for row in existing_user_trips if row.get("status") == "ACTIVE")
+        if active_count >= _max_active_trips_per_user():
+            return _resp(429, {"error": "Active trip limit reached. End an existing trip before creating a new one."})
     if "useLiveWeather" in body and not isinstance(body["useLiveWeather"], bool):
         return _resp(400, {"error": "useLiveWeather must be a boolean."})
     use_live_weather = bool(body.get("useLiveWeather", False))
@@ -343,6 +534,7 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
 
     item = {
         "tripId": trip_id,
+        **({"userId": user_id} if user_id else {}),
         "email": email,
         "leg1": leg1_item,
         "leg2": leg2_item,
@@ -395,10 +587,13 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
         "expiresAt": int((now_utc + timedelta(days=1)).timestamp()),
     }
 
+    end_utc = _compute_schedule_end_utc(now_utc, provider, leg2_date_str, dep_min)
+    expires_utc = max(now_utc + timedelta(days=1), end_utc + timedelta(hours=12))
+    item["expiresAt"] = int(expires_utc.timestamp())
+
     TRIPS.put_item(Item=_dec(item), ConditionExpression="attribute_not_exists(tripId)")
 
     # Create per-trip EventBridge Scheduler heartbeat (auto-deletes on completion)
-    end_utc = now_utc + timedelta(hours=6)
     if provider == "sim":
         rate_expr = "rate(1 minute)"
     elif provider == "railradar":
@@ -432,35 +627,7 @@ def _create_trip(body: Dict[str, Any]) -> Dict[str, Any]:
 
 def _ensure_email_subscription(email: str, trip_id: str) -> str:
     """Subscribe email or append trip_id to an existing confirmed email subscription's FilterPolicy."""
-    target = email.strip().lower()
-    try:
-        paginator = sns.get_paginator("list_subscriptions_by_topic")
-        for page in paginator.paginate(TopicArn=ALERT_TOPIC_ARN):
-            for sub in page.get("Subscriptions", []):
-                if sub.get("Protocol") == "email" and sub.get("Endpoint", "").lower() == target:
-                    arn = sub.get("SubscriptionArn", "")
-                    if arn.startswith("arn:aws:sns:"):
-                        attrs = sns.get_subscription_attributes(SubscriptionArn=arn).get("Attributes", {})
-                        policy = json.loads(attrs.get("FilterPolicy") or "{}")
-                        ids = list(policy.get("tripId", []))
-                        if trip_id not in ids:
-                            ids = (ids + [trip_id])[-20:]
-                            sns.set_subscription_attributes(
-                                SubscriptionArn=arn,
-                                AttributeName="FilterPolicy",
-                                AttributeValue=json.dumps({"tripId": ids}),
-                            )
-                        return "active"
-                    return "pending_confirmation"
-        sns.subscribe(
-            TopicArn=ALERT_TOPIC_ARN,
-            Protocol="email",
-            Endpoint=email,
-            Attributes={"FilterPolicy": json.dumps({"tripId": [trip_id]})},
-        )
-        return "pending_confirmation"
-    except ClientError:
-        return "error"
+    return ensure_email_subscription(sns, ALERT_TOPIC_ARN, email, trip_id, _max_sns_trips_per_email())
 
 
 def _invoke_evaluator(trip_id: str) -> Dict[str, Any]:
@@ -473,7 +640,7 @@ def _invoke_evaluator(trip_id: str) -> Dict[str, Any]:
     return json.loads(payload) if payload else {}
 
 
-def _lookup_recommendations(t: Dict[str, Any]) -> RecommendationResult:
+def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) -> RecommendationResult:
     stn = str(t["transferStn"]).upper()
     dest = str(t["destStn"]).upper() if t.get("destStn") else None
     if t.get("leg1DataStatus") == DataStatus.DISRUPTED.value:
@@ -504,7 +671,22 @@ def _lookup_recommendations(t: Dict[str, Any]) -> RecommendationResult:
         )
     cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(float(mu), float(sd))
     uncertain = str(t.get("uncertaintyLevel", "")) in ("HIGH", "INSUFFICIENT_DATA")
-    if str(t.get("provider", "sim")) == "railradar":
+    if str(t.get("provider", "sim")) == "railradar" and dest:
+        if not _check_railradar_rate_limit(user_id):
+            fallback = recommend_services(
+                TIMETABLE,
+                stn,
+                cautious_arr,
+                float(t["mctMin"]),
+                destination=dest,
+                exclude_train=str(t["leg2"]["train"]),
+                base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
+                feeder_eta_uncertain=uncertain,
+            )
+            fallback.warnings = list(fallback.warnings) + [
+                "Live backup-train lookup was temporarily rate-limited; showing fallback timetable data if available."
+            ]
+            return fallback
         from common.railradar import fetch_trains_between
 
         live_opts = fetch_trains_between(
@@ -569,14 +751,24 @@ def _fetch_latest_snapshots(trip_id: str) -> list:
     return snaps
 
 
-def _get_trip(trip_id: str) -> Dict[str, Any]:
+def _list_trips(user_id: Optional[str]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(200, {"trips": []})
+    items = _query_user_trips(user_id)
+    items.sort(key=lambda r: float(r.get("originEpoch") or 0), reverse=True)
+    return _resp(200, {"trips": items})
+
+
+def _get_trip(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t:
         return _resp(404, {"error": "Trip not found"})
+    if not _is_owner(t, user_id):
+        return _resp(403, {"error": "Forbidden"})
 
     snaps = _fetch_latest_snapshots(trip_id)
 
-    rec = _lookup_recommendations(t)
+    rec = _lookup_recommendations(t, user_id=user_id)
     alerts = [s for s in snaps if s.get("alert")]
     return _resp(
         200,
@@ -590,16 +782,33 @@ def _get_trip(trip_id: str) -> Dict[str, Any]:
     )
 
 
-def _explain_trip_route(trip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+def _explain_trip_route(trip_id: str, body: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t:
         return _resp(404, {"error": "Trip not found"})
-    rec = _lookup_recommendations(t)
+    if not _is_owner(t, user_id):
+        return _resp(403, {"error": "Forbidden"})
+    rec = _lookup_recommendations(t, user_id=user_id)
     question = str(body.get("question", ""))
     return _resp(200, explain_trip(_clean(t), rec.options, question=question, recommendations=rec.to_dict()))
 
 
-def _patch_trip(trip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+def _tick_trip_route(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+    t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
+    if not t:
+        return _resp(404, {"error": "Trip not found"})
+    if not _is_owner(t, user_id):
+        return _resp(403, {"error": "Forbidden"})
+    res = _invoke_evaluator(trip_id)
+    return _resp(200, res)
+
+
+def _patch_trip(trip_id: str, body: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
+    existing = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
+    if not existing:
+        return _resp(404, {"error": "Trip not found"})
+    if not _is_owner(existing, user_id):
+        return _resp(403, {"error": "Forbidden"})
     allowed: Dict[str, Any] = {}
     if "fog" in body:
         if not isinstance(body["fog"], str) or body["fog"].strip().lower() not in FOG_PRESETS:
@@ -616,13 +825,20 @@ def _patch_trip(trip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         allowed["scenario"] = body["scenario"]
     if not allowed:
         return _resp(400, {"error": "No updatable fields provided"})
+    cond = "attribute_exists(tripId)"
+    attr_names = {f"#{k}": k for k in allowed}
+    attr_vals = {f":{k}": v for k, v in allowed.items()}
+    if _auth_required():
+        cond += " AND #uid = :uid"
+        attr_names["#uid"] = "userId"
+        attr_vals[":uid"] = user_id
     try:
         TRIPS.update_item(
             Key={"tripId": trip_id},
             UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in allowed),
-            ConditionExpression="attribute_exists(tripId)",
-            ExpressionAttributeNames={f"#{k}": k for k in allowed},
-            ExpressionAttributeValues=_dec({f":{k}": v for k, v in allowed.items()}),
+            ConditionExpression=cond,
+            ExpressionAttributeNames=attr_names,
+            ExpressionAttributeValues=_dec(attr_vals),
         )
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
@@ -631,14 +847,26 @@ def _patch_trip(trip_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
     return _resp(200, {"tripId": trip_id, "updated": allowed})
 
 
-def _delete_trip(trip_id: str) -> Dict[str, Any]:
+def _delete_trip(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+    existing = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
+    if not existing:
+        return _resp(404, {"error": "Trip not found"})
+    if not _is_owner(existing, user_id):
+        return _resp(403, {"error": "Forbidden"})
+    cond = "attribute_exists(tripId)"
+    attr_names = {"#s": "status"}
+    attr_vals: Dict[str, Any] = {":ended": "ENDED"}
+    if _auth_required():
+        cond += " AND #uid = :uid"
+        attr_names["#uid"] = "userId"
+        attr_vals[":uid"] = user_id
     try:
         TRIPS.update_item(
             Key={"tripId": trip_id},
             UpdateExpression="SET #s = :ended",
-            ConditionExpression="attribute_exists(tripId)",
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={":ended": "ENDED"},
+            ConditionExpression=cond,
+            ExpressionAttributeNames=attr_names,
+            ExpressionAttributeValues=attr_vals,
         )
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
@@ -648,6 +876,8 @@ def _delete_trip(trip_id: str) -> Dict[str, Any]:
         scheduler.delete_schedule(Name=f"fog-{trip_id}", GroupName="default")
     except ClientError:
         pass
+    if existing.get("email"):
+        remove_trip_from_email_subscription(sns, ALERT_TOPIC_ARN, str(existing["email"]), trip_id)
     return _resp(200, {"tripId": trip_id, "status": "ENDED"})
 
 
@@ -664,31 +894,43 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
     path = event.get("rawPath", "/")
     path_params = event.get("pathParameters") or {}
-    raw_body = event.get("body")
-    if raw_body:
-        try:
-            body = json.loads(raw_body)
-        except (ValueError, TypeError):
-            return _resp(400, {"error": "Request body must be valid JSON."})
-        if not isinstance(body, dict):
-            return _resp(400, {"error": "Request body must be a JSON object."})
-    else:
-        body = {}
 
     try:
+        # Public routes (no authentication required)
         if method == "GET" and path == "/health":
             return _resp(200, {"ok": True, "service": "fogmode"})
         if method == "GET" and path == "/scenarios":
             return _list_scenarios()
+
+        # Fail-closed authentication gate for all private/quota-sensitive routes (before parsing body)
+        user_id, claim_email = _get_auth_user(event)
+        if _auth_required() and not user_id:
+            return _resp(401, {"error": "Unauthorized: valid authentication token required."})
+
+        raw_body = event.get("body")
+        if raw_body:
+            try:
+                body = json.loads(raw_body)
+            except (ValueError, TypeError):
+                return _resp(400, {"error": "Request body must be valid JSON."})
+            if not isinstance(body, dict):
+                return _resp(400, {"error": "Request body must be a JSON object."})
+        else:
+            body = {}
+
         if method == "GET" and path.startswith("/weather/"):
-            stn = path_params.get("station", "CNB").upper()
+            stn = str(path_params.get("station", "CNB")).strip().upper()
+            if not _STATION_RE.fullmatch(stn):
+                return _resp(400, {"error": "Valid station code is required (2-10 alphanumeric characters)."})
             return _resp(200, get_corridor_fog(stn, enable_live=True))
         if method == "GET" and path.startswith("/railradar/train/"):
             from common.railradar import fetch_live_train, fetch_train_schedule
 
             tno = str(path_params.get("number", "")).strip()
-            if not tno:
-                return _resp(400, {"error": "Train number is required."})
+            if not tno or not _TRAIN_NO_RE.fullmatch(tno):
+                return _resp(400, {"error": "Valid train number is required (3-10 alphanumeric characters)."})
+            if not _check_railradar_rate_limit(user_id):
+                return _resp(429, {"error": "Too many train lookup requests. Please wait a minute."})
             sched = fetch_train_schedule(tno)
             if not sched:
                 return _resp(404, {"error": f"Could not fetch live schedule for train {tno}."})
@@ -710,20 +952,24 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                         },
                     }
             return _resp(200, sched)
+        if method == "GET" and path == "/trips":
+            return _list_trips(user_id)
         if method == "POST" and path == "/trips":
-            return _create_trip(body)
+            return _create_trip(body, user_id=user_id, claim_email=claim_email, access_token=_extract_bearer_token(event))
+        if "id" in path_params and str(path_params["id"]).startswith(RATE_LIMIT_PREFIX):
+            return _resp(404, {"error": "Trip not found"})
         if method == "GET" and "id" in path_params and not path.endswith("/tick"):
-            return _get_trip(path_params["id"])
+            return _get_trip(path_params["id"], user_id=user_id)
         if method == "PATCH" and "id" in path_params:
-            return _patch_trip(path_params["id"], body)
+            return _patch_trip(path_params["id"], body, user_id=user_id)
         if method == "DELETE" and "id" in path_params:
-            return _delete_trip(path_params["id"])
+            return _delete_trip(path_params["id"], user_id=user_id)
         if method == "POST" and "id" in path_params and path.endswith("/tick"):
-            res = _invoke_evaluator(path_params["id"])
-            return _resp(200, res)
+            return _tick_trip_route(path_params["id"], user_id=user_id)
         if method == "POST" and "id" in path_params and path.endswith("/explain"):
-            return _explain_trip_route(path_params["id"], body)
+            return _explain_trip_route(path_params["id"], body, user_id=user_id)
         return _resp(404, {"error": f"Unknown route {method} {path}"})
     except Exception as exc:
-        print(json.dumps({"level": "ERROR", "msg": "tripapi_unhandled_error", "method": method, "path": path, "err": str(exc)}))
+        # Log only non-sensitive metadata (never headers, tokens, or raw request body)
+        print(json.dumps({"level": "ERROR", "msg": "tripapi_unhandled_error", "method": method, "path": path, "errType": type(exc).__name__}))
         return _resp(500, {"error": "Internal server error"})

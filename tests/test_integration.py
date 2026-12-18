@@ -5,7 +5,9 @@ import copy
 import importlib
 import io
 import json
+import re
 import sys
+import threading
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -51,6 +53,7 @@ class FakeDynamoTable:
         self.sort_key = sort_key
         self.items: Dict[Any, Dict[str, Any]] = {}
         self.force_conflict_next = False
+        self._lock = threading.Lock()
 
     def _pk(self, key: Dict[str, Any]) -> Any:
         if self.sort_key:
@@ -82,39 +85,73 @@ class FakeDynamoTable:
     ) -> Dict[str, Any]:
         _validate_ddb_value(ExpressionAttributeValues)
         pk = self._pk(Key)
-        cur = copy.deepcopy(self.items.get(pk, {}))
-        if self.force_conflict_next:
-            self.force_conflict_next = False
-            raise ClientError(
-                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Forced conflict"}},
-                "UpdateItem",
-            )
-        if ConditionExpression == f"attribute_exists({self.key_name})" and pk not in self.items:
-            raise ClientError(
-                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Does not exist"}},
-                "UpdateItem",
-            )
-        if ConditionExpression == "#version = :expected":
-            expected = ExpressionAttributeValues[":expected"]
-            if cur.get("version") != expected:
+        with self._lock:
+            cur = copy.deepcopy(self.items.get(pk, {self.key_name: Key[self.key_name]} if not self.sort_key else {self.key_name: Key[self.key_name], self.sort_key: Key[self.sort_key]}))
+            if self.force_conflict_next:
+                self.force_conflict_next = False
                 raise ClientError(
-                    {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Version mismatch"}},
+                    {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Forced conflict"}},
                     "UpdateItem",
                 )
-        assert UpdateExpression.startswith("SET ")
-        for clause in UpdateExpression[4:].split(","):
-            lhs, rhs = [p.strip() for p in clause.split("=", 1)]
-            attr = ExpressionAttributeNames[lhs]
-            val = ExpressionAttributeValues[rhs]
-            cur[attr] = copy.deepcopy(val)
-        self.items[pk] = cur
-        return {"Attributes": copy.deepcopy(cur)}
+            if ConditionExpression == f"attribute_exists({self.key_name})" and pk not in self.items:
+                raise ClientError(
+                    {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Does not exist"}},
+                    "UpdateItem",
+                )
+            if ConditionExpression == f"attribute_exists({self.key_name}) AND #uid = :uid":
+                if pk not in self.items or cur.get(ExpressionAttributeNames["#uid"]) != ExpressionAttributeValues[":uid"]:
+                    raise ClientError(
+                        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Owner mismatch or missing"}},
+                        "UpdateItem",
+                    )
+            if ConditionExpression == "#version = :expected":
+                expected = ExpressionAttributeValues[":expected"]
+                if cur.get("version") != expected:
+                    raise ClientError(
+                        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Version mismatch"}},
+                        "UpdateItem",
+                    )
+            if ConditionExpression == "attribute_not_exists(#c) OR #c < :limit":
+                attr_c = ExpressionAttributeNames["#c"]
+                limit = ExpressionAttributeValues[":limit"]
+                if attr_c in cur and not (cur[attr_c] < limit):
+                    raise ClientError(
+                        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Limit reached"}},
+                        "UpdateItem",
+                    )
+            assert UpdateExpression.startswith("SET ")
+            add_part = ""
+            set_part = UpdateExpression[4:]
+            if " ADD " in set_part:
+                set_part, add_part = set_part.split(" ADD ", 1)
+            for clause in re.split(r",\s*(?![^()]*\))", set_part):
+                clause = clause.strip()
+                if not clause:
+                    continue
+                lhs, rhs = [p.strip() for p in clause.split("=", 1)]
+                attr = ExpressionAttributeNames[lhs]
+                m = re.fullmatch(r"if_not_exists\(\s*([^,\s]+)\s*,\s*([^\s)]+)\s*\)", rhs)
+                if m:
+                    chk_attr = ExpressionAttributeNames[m.group(1)]
+                    if chk_attr not in cur:
+                        cur[attr] = copy.deepcopy(ExpressionAttributeValues[m.group(2)])
+                else:
+                    cur[attr] = copy.deepcopy(ExpressionAttributeValues[rhs])
+            if add_part.strip():
+                for clause in add_part.split(","):
+                    lhs, rhs = clause.strip().split()
+                    attr = ExpressionAttributeNames[lhs]
+                    cur[attr] = cur.get(attr, 0) + copy.deepcopy(ExpressionAttributeValues[rhs])
+            self.items[pk] = cur
+            return {"Attributes": copy.deepcopy(cur)}
 
     def query(
         self,
         KeyConditionExpression: Any,
         ScanIndexForward: bool = True,
         Limit: int = 50,
+        IndexName: str | None = None,
+        ExclusiveStartKey: Any = None,
     ) -> Dict[str, Any]:
         # Extract simple equality/gte values from boto3 ConditionExpression
         expr = KeyConditionExpression.get_expression()
@@ -140,13 +177,34 @@ class FakeDynamoTable:
         return {"Items": matched[:Limit]}
 
 
-def _http_event(method: str, path: str, body: Dict[str, Any] | None = None, path_params: Dict[str, str] | None = None):
-    return {
-        "requestContext": {"http": {"method": method}},
+def _http_event(
+    method: str,
+    path: str,
+    body: Dict[str, Any] | None = None,
+    path_params: Dict[str, str] | None = None,
+    user_id: str | None = "test-user-1",
+    email: str | None = None,
+    auth: bool = True,
+    headers: Dict[str, str] | None = None,
+    query_params: Dict[str, str] | None = None,
+):
+    rc: Dict[str, Any] = {"http": {"method": method}}
+    if auth and user_id is not None:
+        claims: Dict[str, Any] = {"sub": user_id}
+        if email is not None:
+            claims["email"] = email
+        rc["authorizer"] = {"jwt": {"claims": claims}}
+    ev: Dict[str, Any] = {
+        "requestContext": rc,
         "rawPath": path,
         "pathParameters": path_params or {},
         "body": json.dumps(body) if body is not None else None,
     }
+    if headers:
+        ev["headers"] = headers
+    if query_params:
+        ev["queryStringParameters"] = query_params
+    return ev
 
 
 @pytest.fixture
@@ -189,6 +247,7 @@ def wired_app(monkeypatch):
 
     api.lam = MagicMock()
     api.lam.invoke.side_effect = _invoke
+    api.cognito_idp = MagicMock()
 
     return api, ev, trips, snaps, timetable, sns_mock, sched_mock
 

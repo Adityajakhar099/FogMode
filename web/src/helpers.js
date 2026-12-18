@@ -3,6 +3,19 @@
  * Zero DOM/React dependencies so this module can be unit-tested directly with `node --test`.
  */
 
+const HTML_ESCAPE_MAP = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;"
+};
+
+export function escapeHtml(value) {
+  if (value === null || value === undefined) return "";
+  return String(value).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
+}
+
 export const PROFILE_MULTIPLIERS = {
   easy: 0.75,
   normal: 1.0,
@@ -317,4 +330,12 @@ export function isSimulatedTrip(trip) {
   if (String(trip.dataKind || "").toLowerCase() === "simulated") return true;
   if (String(trip.dataSource || "").toLowerCase() === "simulator") return true;
   return !trip.provider;
+}
+
+export function isDemoOption(opt) {
+  if (!opt) return true;
+  if (opt.isDemoData != null) return Boolean(opt.isDemoData);
+  if (opt.isDemo != null) return Boolean(opt.isDemo);
+  if (String(opt.kind || "").toLowerCase().includes("demo")) return true;
+  return false;
 }

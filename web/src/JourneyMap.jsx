@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { Compass, Layers, LocateFixed, Train } from "lucide-react";
-import { fmtClock } from "./helpers";
+import { escapeHtml, fmtClock } from "./helpers";
 
 const DEMO_CORRIDOR_ORDER = ["NDLS", "GZB", "ALJN", "TDL", "ETW", "CNB", "LKO", "PRYJ", "BSB", "DDU", "PNBE"];
 
@@ -61,10 +61,10 @@ function makePulseIcon(color, label) {
   return L.divIcon({
     className: "fm-train-marker-wrap",
     html: `
-      <div class="fm-pulse-pin" style="--pin-color:${color}">
+      <div class="fm-pulse-pin" style="--pin-color:${escapeHtml(color)}">
         <span class="fm-pulse-ring"></span>
         <span class="fm-pulse-core">🚆</span>
-        <span class="fm-pulse-tag">${label}</span>
+        <span class="fm-pulse-tag">${escapeHtml(label)}</span>
       </div>
     `,
     iconSize: [32, 32],
@@ -75,7 +75,7 @@ function makePulseIcon(color, label) {
 function makeLandmarkIcon(bg, border, text) {
   return L.divIcon({
     className: "fm-landmark-wrap",
-    html: `<div class="fm-landmark" style="background:${bg};border-color:${border}">${text}</div>`,
+    html: `<div class="fm-landmark" style="background:${escapeHtml(bg)};border-color:${escapeHtml(border)}">${escapeHtml(text)}</div>`,
     iconSize: [28, 28],
     iconAnchor: [14, 14]
   });
@@ -400,14 +400,22 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
       const isBoard = idx === 0;
       if (st.code === transfer) return;
       const w = weatherByCode[st.code];
-      const wLine = w ? `<br/>Visibility: <b>${Math.round(w.minVisibilityM)} m</b> (${w.fogCategory})` : "";
-      const timeLine = st.departure || st.arrival ? `<br/>Sched: ${st.arrival || "—"} / ${st.departure || "—"}` : "";
-      const pfLine = st.platform ? ` · PF ${st.platform}` : "";
+      const wLine =
+        w && Number.isFinite(Number(w.minVisibilityM))
+          ? `<br/>Visibility: <b>${Math.round(Number(w.minVisibilityM))} m</b> (${escapeHtml(w.fogCategory)})`
+          : "";
+      const timeLine =
+        st.departure || st.arrival
+          ? `<br/>Sched: ${escapeHtml(st.arrival || "—")} / ${escapeHtml(st.departure || "—")}`
+          : "";
+      const pfLine = st.platform ? ` · PF ${escapeHtml(st.platform)}` : "";
+      const safeCode = escapeHtml(st.code);
+      const safeName = escapeHtml(st.name);
 
       if (isBoard) {
         L.marker([st.lat, st.lon], { icon: makeLandmarkIcon("#16a34a", "#ffffff", "S") })
-          .bindPopup(`<b>Board Here · ${st.code}</b><br/>${st.name}${timeLine}${pfLine}${wLine}`)
-          .bindTooltip(`Board: ${st.code}`, { direction: "top", offset: [0, -14] })
+          .bindPopup(`<b>Board Here · ${safeCode}</b><br/>${safeName}${timeLine}${pfLine}${wLine}`)
+          .bindTooltip(`Board: ${safeCode}`, { direction: "top", offset: [0, -14] })
           .addTo(group);
       } else {
         L.circleMarker([st.lat, st.lon], {
@@ -417,8 +425,8 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
           fillColor: "#ffffff",
           fillOpacity: 1
         })
-          .bindPopup(`<b>${st.code} · ${st.name}</b><br/>Train 1 intermediate stop${timeLine}${pfLine}${wLine}`)
-          .bindTooltip(`${st.code} · ${st.name}`, { direction: "top" })
+          .bindPopup(`<b>${safeCode} · ${safeName}</b><br/>Train 1 intermediate stop${timeLine}${pfLine}${wLine}`)
+          .bindTooltip(`${safeCode} · ${safeName}`, { direction: "top" })
           .addTo(group);
       }
     });
@@ -428,14 +436,22 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
       if (st.code === transfer) return;
       const isDest = idx === stops2.length - 1;
       const w = weatherByCode[st.code];
-      const wLine = w ? `<br/>Visibility: <b>${Math.round(w.minVisibilityM)} m</b> (${w.fogCategory})` : "";
-      const timeLine = st.arrival || st.departure ? `<br/>Sched: ${st.arrival || "—"} / ${st.departure || "—"}` : "";
-      const pfLine = st.platform ? ` · PF ${st.platform}` : "";
+      const wLine =
+        w && Number.isFinite(Number(w.minVisibilityM))
+          ? `<br/>Visibility: <b>${Math.round(Number(w.minVisibilityM))} m</b> (${escapeHtml(w.fogCategory)})`
+          : "";
+      const timeLine =
+        st.arrival || st.departure
+          ? `<br/>Sched: ${escapeHtml(st.arrival || "—")} / ${escapeHtml(st.departure || "—")}`
+          : "";
+      const pfLine = st.platform ? ` · PF ${escapeHtml(st.platform)}` : "";
+      const safeCode = escapeHtml(st.code);
+      const safeName = escapeHtml(st.name);
 
       if (isDest) {
         L.marker([st.lat, st.lon], { icon: makeLandmarkIcon("#0B1F3A", "#ffffff", "D") })
-          .bindPopup(`<b>Final Destination · ${st.code}</b><br/>${st.name}${timeLine}${pfLine}${wLine}`)
-          .bindTooltip(`Dest: ${st.code}`, { direction: "top", offset: [0, -14] })
+          .bindPopup(`<b>Final Destination · ${safeCode}</b><br/>${safeName}${timeLine}${pfLine}${wLine}`)
+          .bindTooltip(`Dest: ${safeCode}`, { direction: "top", offset: [0, -14] })
           .addTo(group);
       } else {
         L.circleMarker([st.lat, st.lon], {
@@ -445,8 +461,8 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
           fillColor: "#FFFBEB",
           fillOpacity: 1
         })
-          .bindPopup(`<b>${st.code} · ${st.name}</b><br/>Train 2 stop${timeLine}${pfLine}${wLine}`)
-          .bindTooltip(`${st.code} · ${st.name}`, { direction: "top" })
+          .bindPopup(`<b>${safeCode} · ${safeName}</b><br/>Train 2 stop${timeLine}${pfLine}${wLine}`)
+          .bindTooltip(`${safeCode} · ${safeName}`, { direction: "top" })
           .addTo(group);
       }
     });
@@ -456,7 +472,10 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
       const ringColor =
         outcome.code === "MISSED" ? "#dc2626" : outcome.code === "CAUGHT" ? "#16a34a" : "#FF9900";
       const w = weatherByCode[interStop.code];
-      const wLine = w ? `<br/>Fog visibility: <b>${Math.round(w.minVisibilityM)} m</b> (${w.fogCategory})` : "";
+      const wLine =
+        w && Number.isFinite(Number(w.minVisibilityM))
+          ? `<br/>Fog visibility: <b>${Math.round(Number(w.minVisibilityM))} m</b> (${escapeHtml(w.fogCategory)})`
+          : "";
       L.circleMarker([interStop.lat, interStop.lon], {
         radius: 20,
         color: ringColor,
@@ -470,10 +489,10 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
         zIndexOffset: 600
       })
         .bindPopup(
-          `<b>INTERCHANGE · ${interStop.code} (${interStop.name})</b><br/>` +
-            `<b>${outcome.badge}</b><br/>${outcome.headline}${wLine}`
+          `<b>INTERCHANGE · ${escapeHtml(interStop.code)} (${escapeHtml(interStop.name)})</b><br/>` +
+            `<b>${escapeHtml(outcome.badge)}</b><br/>${escapeHtml(outcome.headline)}${wLine}`
         )
-        .bindTooltip(`Interchange: ${interStop.code}`, {
+        .bindTooltip(`Interchange: ${escapeHtml(interStop.code)}`, {
           permanent: true,
           direction: "bottom",
           offset: [0, 15],
@@ -487,15 +506,15 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
       const delayTxt = trip?.mu != null ? `+${Math.round(Number(trip.mu))}m` : "Live";
       const statusTag = t1Phase === "ARRIVED" ? `T1 ${trip?.leg1?.train} · Arrived` : `T1 ${trip?.leg1?.train} · ${delayTxt}`;
       const curStn = trip?.leg1LiveMeta?.current_station_name
-        ? `<br/>Near: <b>${trip.leg1LiveMeta.current_station_name}</b>`
+        ? `<br/>Near: <b>${escapeHtml(trip.leg1LiveMeta.current_station_name)}</b>`
         : "";
       L.marker(pos1, {
         icon: makePulseIcon("#0B57D0", statusTag),
         zIndexOffset: 1000
       })
         .bindPopup(
-          `<b>🚆 Train 1 · ${trip?.leg1?.train}</b><br/>${trip?.leg1?.trainName || "Feeder Train"}${curStn}<br/>` +
-            `Status: <b>${outcome.t1Clock}</b> (Delay ${delayTxt})`
+          `<b>🚆 Train 1 · ${escapeHtml(trip?.leg1?.train)}</b><br/>${escapeHtml(trip?.leg1?.trainName || "Feeder Train")}${curStn}<br/>` +
+            `Status: <b>${escapeHtml(outcome.t1Clock)}</b> (Delay ${escapeHtml(delayTxt)})`
         )
         .addTo(group);
     }
@@ -511,15 +530,15 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
             : `T2 ${trip?.leg2?.train} · ${delay2}`;
       const pinColor2 = t2Phase === "DEPARTED" && outcome.code === "MISSED" ? "#dc2626" : "#D97706";
       const curStn2 = trip?.leg2LiveMeta?.current_station_name
-        ? `<br/>Near: <b>${trip.leg2LiveMeta.current_station_name}</b>`
+        ? `<br/>Near: <b>${escapeHtml(trip.leg2LiveMeta.current_station_name)}</b>`
         : "";
       L.marker(pos2, {
         icon: makePulseIcon(pinColor2, tag2),
         zIndexOffset: 950
       })
         .bindPopup(
-          `<b>🚆 Train 2 · ${trip?.leg2?.train}</b><br/>${trip?.leg2?.trainName || "Connecting Train"}${curStn2}<br/>` +
-            `Status: <b>${outcome.t2Clock}</b> (${delay2})`
+          `<b>🚆 Train 2 · ${escapeHtml(trip?.leg2?.train)}</b><br/>${escapeHtml(trip?.leg2?.trainName || "Connecting Train")}${curStn2}<br/>` +
+            `Status: <b>${escapeHtml(outcome.t2Clock)}</b> (${escapeHtml(delay2)})`
         )
         .addTo(group);
     }

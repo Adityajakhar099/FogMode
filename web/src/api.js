@@ -3,17 +3,40 @@ const ENV_API = typeof import.meta !== "undefined" && import.meta.env ? import.m
 export const API_URL = (ENV_API || DEFAULT_API).replace(/\/$/, "");
 const DEFAULT_TIMEOUT_MS = 15000;
 
+let _getToken = null;
+let _onUnauthorized = null;
+
+export function setAuthHandlers({ getToken = null, onUnauthorized = null } = {}) {
+  _getToken = getToken;
+  _onUnauthorized = onUnauthorized;
+}
+
+const PUBLIC_PATHS = new Set(["/health", "/scenarios"]);
+
 async function req(path, opts = {}) {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, headers, ...rest } = opts;
+  const pathname = String(path).split("?")[0];
+  const isPublic = PUBLIC_PATHS.has(pathname);
+  const reqHeaders = { "Content-Type": "application/json", ...(headers || {}) };
+  if (!isPublic && typeof _getToken === "function") {
+    const token = await _getToken();
+    if (token) {
+      reqHeaders.Authorization = `Bearer ${token}`;
+    }
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${API_URL}${path}`, {
-      headers: { "Content-Type": "application/json", ...(headers || {}) },
+      headers: reqHeaders,
       signal: controller.signal,
       ...rest
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && !isPublic && typeof _onUnauthorized === "function") {
+      _onUnauthorized();
+    }
     if (!res.ok) {
       throw new Error(data.error || `Request failed (${res.status})`);
     }
@@ -34,6 +57,7 @@ export const api = {
   weather: (stn) => req(`/weather/${encodeURIComponent(stn)}`),
   railradarTrain: (number, withLive = true) =>
     req(`/railradar/train/${encodeURIComponent(number)}${withLive ? "?live=1" : ""}`),
+  listTrips: () => req("/trips"),
   createTrip: (payload) => req("/trips", { method: "POST", body: JSON.stringify(payload) }),
   getTrip: (id) => req(`/trips/${encodeURIComponent(id)}`),
   patchTrip: (id, payload) => req(`/trips/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),

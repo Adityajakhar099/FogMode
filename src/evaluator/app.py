@@ -29,6 +29,7 @@ from common.fogmode_risk import (
 from common.messages import render_alert
 from common.providers import get_provider
 from common.recommend import recommend_services
+from common.sns_filters import remove_trip_from_email_subscription
 from common.weather import get_corridor_fog, get_route_weather
 
 ddb = boto3.resource("dynamodb")
@@ -430,6 +431,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             transfer_stn_str,
             fallback_fog=fallback_fog,
             enable_live=use_live_weather,
+            **extra_weather_kw,
         )
     leg2_has_route_info = bool(
         leg2_cfg.get("origin") or leg2_cfg.get("routeStations") or leg2_cfg.get("originatesAtTransfer")
@@ -800,6 +802,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     if finished_sim:
         _stop_schedule(trip_id)
+        if t.get("email"):
+            remove_trip_from_email_subscription(sns, TOPIC, str(t["email"]), trip_id)
 
     # Structured CloudWatch log (and EMF-ready fields)
     print(

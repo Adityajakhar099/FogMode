@@ -4,6 +4,7 @@ import {
   STATE_META,
   computeJourneyGap,
   dedupeUncertaintyReasons,
+  escapeHtml,
   fmtCachedTime,
   fmtClock,
   fmtMinutes,
@@ -16,9 +17,20 @@ import {
   formatRouteBasis,
   formatTrainDataStatus,
   formatUncertaintyReason,
+  isDemoOption,
   isSimulatedTrip,
   validateJourneyForm
 } from "../src/helpers.js";
+
+describe("escapeHtml", () => {
+  it("escapes HTML metacharacters and handles null/undefined safely", () => {
+    assert.equal(escapeHtml('<img src=x onerror="alert(1)">'), "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
+    assert.equal(escapeHtml("A & B 'C'"), "A &amp; B &#39;C&#39;");
+    assert.equal(escapeHtml(null), "");
+    assert.equal(escapeHtml(undefined), "");
+    assert.equal(escapeHtml("CNB"), "CNB");
+  });
+});
 
 describe("fmtClock", () => {
   it("formats minutes from 10:00 demo origin and avoids :60 rollover bug", () => {
@@ -185,5 +197,10 @@ describe("status, uncertainty, provenance, and legacy trip compatibility", () =>
     assert.equal(isSimulatedTrip({ provider: "sim" }), true);
     assert.equal(isSimulatedTrip({}), true);
     assert.equal(isSimulatedTrip({ provider: "http", dataKind: "observed", dataSource: "railradar" }), false);
+    assert.equal(isDemoOption({ isDemoData: true }), true);
+    assert.equal(isDemoOption({ isDemoData: false, isDemo: false }), false);
+    assert.equal(isDemoOption({ isDemo: true }), true);
+    assert.equal(isDemoOption({ kind: "demo-timetable" }), true);
+    assert.equal(isDemoOption({ source: "railradar-live", isDemoData: false }), false);
   });
 });

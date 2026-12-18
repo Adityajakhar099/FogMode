@@ -104,6 +104,7 @@ def test_e2e_cancelled_and_short_terminated_legs(wired_app, monkeypatch):
         trips.put_item(
             {
                 "tripId": tid,
+                "userId": "test-user-1",
                 "status": "ACTIVE",
                 "state": "UNKNOWN",
                 "fog": "clear",
@@ -245,6 +246,7 @@ def test_get_trip_snapshot_pagination_returns_latest_200_chronologically(wired_a
     trips.put_item(
         {
             "tripId": tid,
+            "userId": "test-user-1",
             "status": "ACTIVE",
             "state": "SAFE",
             "fog": "clear",
@@ -289,6 +291,7 @@ def test_get_trip_response_matches_frontend_contract_and_legacy_trip(wired_app):
     trips.put_item(
         {
             "tripId": "legacy-ui",
+            "userId": "test-user-1",
             "status": "ACTIVE",
             "state": "UNKNOWN",
             "fog": "dense",
@@ -367,7 +370,10 @@ def test_http_provider_url_encodes_query_parameters():
 def test_tripapi_rejects_malformed_create_inputs_with_400(wired_app, raw_body):
     api, _, trips, _, _, _, _ = wired_app
     event = {
-        "requestContext": {"http": {"method": "POST"}},
+        "requestContext": {
+            "http": {"method": "POST"},
+            "authorizer": {"jwt": {"claims": {"sub": "test-user-1"}}},
+        },
         "rawPath": "/trips",
         "pathParameters": {},
         "body": raw_body,
@@ -403,7 +409,7 @@ def test_tripapi_patch_and_delete_nonexistent_return_404_without_creating_rows(w
 )
 def test_tripapi_patch_rejects_invalid_fields_with_400(wired_app, bad_patch):
     api, _, trips, _, _, _, _ = wired_app
-    trips.put_item({"tripId": "t1", "status": "ACTIVE"})
+    trips.put_item({"tripId": "t1", "userId": "test-user-1", "status": "ACTIVE"})
     res = api.handler(_http_event("PATCH", "/trips/t1", bad_patch, path_params={"id": "t1"}), None)
     assert res["statusCode"] == 400
 

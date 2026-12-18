@@ -11,6 +11,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
 
 from common.fogmode_risk import normalize_train_status
@@ -21,6 +22,20 @@ STATIC_CACHE_TTL_S = 43200.0  # 12 hours for schedules & trains-between
 
 _API_KEY_CACHE: Optional[str] = None
 _RESP_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _reject_non_finite_constant(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {val}")
+
+
+def _finite_float_opt(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if isfinite(f) else None
 
 
 def _get_api_key() -> str:
@@ -63,7 +78,7 @@ def _get_json(path: str, ttl_s: float = LIVE_CACHE_TTL_S, timeout_s: float = 6.0
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+            payload = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_constant)
         if isinstance(payload, dict) and payload.get("success") and isinstance(payload.get("data"), dict):
             _RESP_CACHE[path] = (now, payload["data"])
             return payload["data"]
@@ -143,21 +158,21 @@ def fetch_live_train(
             raw_d = halt.get("delayDeparture") if halt.get("delayDeparture") is not None else halt.get("delayArrival")
             sched_iso = halt.get("scheduledDeparture") or halt.get("scheduledArrival")
         if raw_d is not None:
-            delay = float(raw_d)
+            delay = _finite_float_opt(raw_d)
         sched_epoch = _parse_iso_epoch(sched_iso)
         if sched_epoch is not None:
             run_left = max(0.0, (sched_epoch - updated_epoch) / 60.0)
 
     if delay is None and data.get("delayMinutes") is not None:
-        delay = float(data["delayMinutes"])
-    if run_left is None:
-        run_left = 60.0
+        delay = _finite_float_opt(data["delayMinutes"])
+    # Do not fabricate a default run_left (e.g. 60.0) when scheduled arrival is unavailable;
+    # leave None so the risk engine marks run_left_missing honestly.
 
     norm_status = normalize_train_status(train_status, has_delay=delay is not None)
     cur_loc = data.get("currentLocation") or {}
     cur_code = str(cur_loc.get("stationCode") or "").upper()
-    cur_lat = cur_loc.get("lat")
-    cur_lon = cur_loc.get("lng") if cur_loc.get("lng") is not None else cur_loc.get("lon")
+    cur_lat = _finite_float_opt(cur_loc.get("lat"))
+    cur_lon = _finite_float_opt(cur_loc.get("lng") if cur_loc.get("lng") is not None else cur_loc.get("lon"))
     if (cur_lat is None or cur_lon is None) and cur_code:
         # Look up exact GPS from cached full schedule (zero extra API call if already cached)
         sched_cached = _RESP_CACHE.get(f"/trains/{tno}")
@@ -165,14 +180,14 @@ def fetch_live_train(
             for st_row in sched_cached[1].get("route") or []:
                 st_obj = st_row.get("station") or {}
                 if str(st_obj.get("code") or "").upper() == cur_code:
-                    cur_lat = st_obj.get("lat")
-                    cur_lon = st_obj.get("lng")
+                    cur_lat = _finite_float_opt(st_obj.get("lat"))
+                    cur_lon = _finite_float_opt(st_obj.get("lng"))
                     break
 
     return {
-        "t_min": round(t_min, 2),
+        "t_min": round(t_min, 2) if isfinite(t_min) else round(max(0.0, float(now_min)), 2),
         "delay_min": delay,
-        "run_left_min": round(run_left, 1),
+        "run_left_min": round(run_left, 1) if run_left is not None and isfinite(run_left) else None,
         "status": norm_status,
         "source": "railradar-live",
         "kind": "observed" if provenance == "observed" else "estimated",
@@ -182,7 +197,7 @@ def fetch_live_train(
         "current_station_name": cur_loc.get("stationName"),
         "current_lat": cur_lat,
         "current_lon": cur_lon,
-        "speed_kmh": cur_loc.get("speedKmh"),
+        "speed_kmh": _finite_float_opt(cur_loc.get("speedKmh")),
         "last_updated_at": data.get("lastUpdatedAt"),
     }
 
@@ -233,16 +248,28 @@ def fetch_trains_between(
     exclude_train: Optional[str] = None,
     k: int = 3,
 ) -> List[Dict[str, Any]]:
-    """Fetch real catchable connecting trains between two stations from RailRadar."""
+    """Fetch real catchable connecting trains between two stations from RailRadar.
+
+    Handles midnight and multi-day delays (`eta_min_of_day >= 1440`) and emits keys
+    compatible with `common.recommend` (`isDemoData`, `statusVerified`,
+    `isConfirmedService`, `dayOffset`) while retaining legacy `isDemo`/`verified`.
+    """
+    eta_f = _finite_float_opt(eta_min_of_day)
+    mct_f = _finite_float_opt(mct_min)
+    if eta_f is None or mct_f is None or mct_f < 0.0:
+        return []
     f_code = urllib.parse.quote(str(from_stn).strip().upper(), safe="")
     t_code = urllib.parse.quote(str(to_stn).strip().upper(), safe="")
     data = _get_json(f"/trains/between/{f_code}/{t_code}", ttl_s=STATIC_CACHE_TTL_S)
     if not data:
         return []
 
-    earliest = int(eta_min_of_day + mct_min)
+    eta_int = int(eta_f)
+    earliest = int(eta_f + mct_f)
+    base_day = earliest // 1440
     excl = str(exclude_train).strip() if exclude_train else None
     candidates: List[Dict[str, Any]] = []
+    safety_margin = 15.0
 
     for row in data.get("trains") or []:
         tr = row.get("train") or {}
@@ -254,30 +281,45 @@ def fetch_trains_between(
         dep_min = _hhmm_to_min(frm.get("departure"))
         if dep_min is None:
             continue
-        # Handle wrap-around past midnight within the next 18 hours
-        adj_dep = dep_min if dep_min >= earliest else dep_min + 1440
-        wait = adj_dep - int(eta_min_of_day)
+        # Handle midnight and multi-day rollover within the next 18 hours
+        adj_dep = base_day * 1440 + dep_min
+        if adj_dep < earliest:
+            adj_dep += 1440
+        day_offset = adj_dep // 1440
+        wait = adj_dep - eta_int
         margin = adj_dep - earliest
         if margin < 0 or wait > 1080:
             continue
+        dep_str = str(frm.get("departure") or "")
+        dep_label = f"{dep_str} (+{day_offset}d)" if day_offset > 0 and dep_str else dep_str
         candidates.append(
             {
                 "train": tno,
                 "name": tr.get("name", tno),
                 "destination": to.get("code", to_stn),
                 "depMin": dep_min,
-                "depLabel": frm.get("departure", ""),
+                "depLabel": dep_label,
                 "arrLabel": to.get("arrival", ""),
+                "dayOffset": day_offset,
+                "nextDay": day_offset > 0,
                 "durationMin": row.get("duration"),
                 "waitMin": wait,
                 "marginOverMctMin": margin,
-                "mctMin": round(mct_min, 1),
-                "marginStatus": "COMFORTABLE" if margin >= 15 else "TIGHT",
+                "mctMin": round(mct_f, 1),
+                "recommendedSafetyMarginMin": safety_margin,
+                "marginStatus": "COMFORTABLE" if margin >= safety_margin else "TIGHT",
                 "isDemo": False,
+                "isDemoData": False,
                 "verified": False,
+                "statusVerified": False,
+                "statusStale": False,
+                "statusClockSkew": False,
+                "isConfirmedService": False,
+                "dataConfidence": "LOW",
+                "uncertaintyLabels": ["live_backup_status_unverified"],
                 "source": "railradar-live",
                 "kind": "live-timetable",
-                "advisory": "Live schedule via RailRadar — confirm seat availability & platform on IRCTC/NTES.",
+                "advisory": "RailRadar schedule — live running status, seat availability & platform not verified here.",
             }
         )
 

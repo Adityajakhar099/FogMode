@@ -23,12 +23,66 @@ Globals:
         RAILRADAR_SSM_PARAM: /fogmode/railradar_api_key
 
 Resources:
+  FogModeUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Mutable: true
+          Required: true
+
+  FogModeUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-web-client'
+      UserPoolId: !Ref FogModeUserPool
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      EnableTokenRevocation: true
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
   HttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       DefaultRouteSettings:
         ThrottlingBurstLimit: 20
         ThrottlingRateLimit: 10
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${FogModeUserPool}'
+              audience:
+                - !Ref FogModeUserPoolClient
       CorsConfiguration:
         AllowOrigins:
           - https://main.d360c8gxcgo7y0.amplifyapp.com
@@ -41,6 +95,7 @@ Resources:
           - OPTIONS
         AllowHeaders:
           - content-type
+          - authorization
 
   TripsTable:
     Type: AWS::DynamoDB::Table
@@ -49,12 +104,23 @@ Resources:
       AttributeDefinitions:
         - AttributeName: tripId
           AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
       KeySchema:
         - AttributeName: tripId
           KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserIdIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
       TimeToLiveSpecification:
         AttributeName: expiresAt
         Enabled: true
+      StreamSpecification:
+        StreamViewType: OLD_IMAGE
 
   SnapshotsTable:
     Type: AWS::DynamoDB::Table
@@ -142,6 +208,12 @@ Resources:
             - Effect: Allow
               Action: ssm:GetParameter
               Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/fogmode/railradar_api_key'
+            - Effect: Allow
+              Action:
+                - sns:ListSubscriptionsByTopic
+                - sns:GetSubscriptionAttributes
+                - sns:SetSubscriptionAttributes
+              Resource: !Ref AlertTopic
 
   EvaluatorLogGroup:
     Type: AWS::Logs::LogGroup
@@ -176,6 +248,10 @@ Resources:
         Variables:
           EVALUATOR_ARN: !GetAtt EvaluatorFunction.Arn
           SCHEDULER_ROLE_ARN: !GetAtt SchedulerExecutionRole.Arn
+          AUTH_REQUIRED: 'true'
+          COGNITO_USER_POOL_ID: !Ref FogModeUserPool
+          MAX_ACTIVE_TRIPS_PER_USER: '5'
+          MAX_SNS_TRIPS_PER_EMAIL: '5'
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref TripsTable
@@ -209,16 +285,29 @@ Resources:
       Events:
         Health:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Path: /health, Method: GET }
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
         Scenarios:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Path: /scenarios, Method: GET }
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /scenarios
+            Method: GET
+            Auth:
+              Authorizer: NONE
         Weather:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: '/weather/{station}', Method: GET }
         RailRadarTrain:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: '/railradar/train/{number}', Method: GET }
+        ListTrips:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /trips, Method: GET }
         CreateTrip:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: /trips, Method: POST }
@@ -242,6 +331,40 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${TripApiFunction}'
+      RetentionInDays: 7
+
+  SnsCleanupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: cleanup.app.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sns:ListSubscriptionsByTopic
+                - sns:GetSubscriptionAttributes
+                - sns:SetSubscriptionAttributes
+              Resource: !Ref AlertTopic
+      Events:
+        TripsTableRemoveStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt TripsTable.StreamArn
+            StartingPosition: TRIM_HORIZON
+            BatchSize: 10
+            MaximumRetryAttempts: 3
+            BisectBatchOnFunctionError: true
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["REMOVE"], "dynamodb": {"Keys": {"tripId": {"S": [{"anything-but": {"prefix": "RATELIMIT#"}}]}}}}'
+
+  SnsCleanupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${SnsCleanupFunction}'
       RetentionInDays: 7
 
   FogModeDashboard:
@@ -307,3 +430,12 @@ Outputs:
     Value: !Ref AlertTopic
   OpsAlarmTopicArn:
     Value: !Ref OpsAlarmTopic
+  CognitoUserPoolId:
+    Description: Amazon Cognito User Pool ID for passenger authentication
+    Value: !Ref FogModeUserPool
+  CognitoUserPoolClientId:
+    Description: Amazon Cognito App Client ID (public SPA, no secret)
+    Value: !Ref FogModeUserPoolClient
+  CognitoRegion:
+    Description: AWS region hosting the Cognito User Pool
+    Value: !Ref AWS::Region
