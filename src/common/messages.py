@@ -1,7 +1,33 @@
 """Calm, structured passenger-facing alert templates."""
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Tuple
+
+_SNS_SUBJECT_MAX_LEN = 99  # AWS SNS Publish requires strictly < 100 ASCII characters
+
+
+def sanitize_sns_subject(subject: str) -> str:
+    """Sanitize an SNS email Subject to valid printable ASCII (< 100 chars, no line breaks).
+
+    AWS SNS rejects `Publish` calls with `InvalidParameterException` if `Subject` contains
+    non-ASCII characters (such as em-dash `—` or arrow `→`), control characters/newlines,
+    or is >= 100 characters long.
+    """
+    text = str(subject or "")
+    text = (
+        text.replace("\u2014", "-")
+        .replace("\u2013", "-")
+        .replace("\u2192", "->")
+        .replace("\u2026", "...")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+    ascii_only = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in text)
+    cleaned = re.sub(r"\s+", " ", ascii_only).strip()
+    if not cleaned:
+        cleaned = "Fog Mode: Connection update"
+    return cleaned[:_SNS_SUBJECT_MAX_LEN].rstrip()
 
 HEADLINES = {
     "UNKNOWN": "Train status unavailable — verify live updates",

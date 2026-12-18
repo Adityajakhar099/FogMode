@@ -37,6 +37,54 @@ TOTAL_BUDGET_S = 14.0
 DISCLAIMER = "Locations only. Live room availability, prices and booking status are not verified."
 ATTRIBUTION = "© OpenStreetMap contributors"
 ALLOWED_CATEGORIES = {"hotel", "guest_house", "hostel", "motel"}
+IRCTC_RETIRING_ROOMS_URL = "https://www.rr.irctc.co.in/home"
+
+# Curated fallback waiting-room & station-area lodging directory for major Indian railway junctions
+# Used alongside live Overpass results (and as a reliable fallback when Overpass mirrors rate-limit).
+CURATED_STATION_STAYS: Dict[str, List[Dict[str, Any]]] = {
+    "CNB": [
+        {"name": "IRCTC Retiring Rooms & Dormitory (Kanpur Central)", "category": "retiring_room", "distanceM": 50, "address": "Platform 1 / Cantt Side, Kanpur Central", "hourly": True},
+        {"name": "Hotel Landmark Towers", "category": "hotel", "distanceM": 1400, "address": "10 The Mall, Naveen Market, Kanpur", "hourly": False},
+        {"name": "Hotel Royal Cliff", "category": "hotel", "distanceM": 1200, "address": "Mall Road, Near Kanpur Central", "hourly": True},
+        {"name": "Hotel Deep Mayur", "category": "hotel", "distanceM": 450, "address": "Cantt Side, Near Kanpur Central", "hourly": True},
+    ],
+    "NDLS": [
+        {"name": "IRCTC Executive Lounge & Retiring Rooms (New Delhi)", "category": "retiring_room", "distanceM": 50, "address": "Platform 1 & 16, New Delhi Railway Station", "hourly": True},
+        {"name": "Ginger Rail Yatri Niwas (New Delhi)", "category": "hotel", "distanceM": 120, "address": "Ajmeri Gate Side, New Delhi Station", "hourly": True},
+        {"name": "Bloomrooms @ New Delhi Railway Station", "category": "hotel", "distanceM": 350, "address": "8591 Arakashan Road, Paharganj", "hourly": False},
+    ],
+    "PRYJ": [
+        {"name": "IRCTC Retiring Rooms & Dormitory (Prayagraj Jn)", "category": "retiring_room", "distanceM": 50, "address": "Platform 1, Prayagraj Junction", "hourly": True},
+        {"name": "Hotel Kanha Shyam", "category": "hotel", "distanceM": 1300, "address": "Civil Lines, Prayagraj", "hourly": False},
+        {"name": "Hotel Prayag Inn", "category": "hotel", "distanceM": 500, "address": "Leader Road, Near Prayagraj Junction", "hourly": True},
+    ],
+    "LKO": [
+        {"name": "IRCTC Retiring Rooms & AC Waiting Hall (Charbagh)", "category": "retiring_room", "distanceM": 50, "address": "Platform 1, Lucknow Charbagh", "hourly": True},
+        {"name": "Hotel Clarks Avadh", "category": "hotel", "distanceM": 2100, "address": "Mahatma Gandhi Marg, Lucknow", "hourly": False},
+        {"name": "Hotel Charans Plaza", "category": "hotel", "distanceM": 400, "address": "Station Road, Charbagh, Lucknow", "hourly": True},
+    ],
+    "PNBE": [
+        {"name": "IRCTC Retiring Rooms & Dormitory (Patna Junction)", "category": "retiring_room", "distanceM": 50, "address": "Platform 1, Patna Junction", "hourly": True},
+        {"name": "Hotel Maurya Patna", "category": "hotel", "distanceM": 1400, "address": "South Gandhi Maidan, Patna", "hourly": False},
+        {"name": "Hotel Republic Patna", "category": "hotel", "distanceM": 650, "address": "Exhibition Road, Near Patna Jn", "hourly": True},
+    ],
+    "GZB": [
+        {"name": "IRCTC Waiting Hall & Retiring Rooms (Ghaziabad Jn)", "category": "retiring_room", "distanceM": 50, "address": "Platform 1, Ghaziabad Junction", "hourly": True},
+        {"name": "Hotel Mela Plaza", "category": "hotel", "distanceM": 1200, "address": "Ambedkar Road, Ghaziabad", "hourly": True},
+    ],
+    "TDL": [
+        {"name": "IRCTC Waiting Room & Retiring Rooms (Tundla Jn)", "category": "retiring_room", "distanceM": 50, "address": "Platform 2, Tundla Junction", "hourly": True},
+        {"name": "Station Road Guest House (Tundla)", "category": "guest_house", "distanceM": 300, "address": "Station Road, Tundla", "hourly": True},
+    ],
+    "DDU": [
+        {"name": "IRCTC Retiring Rooms & Dormitory (Pt. DD Upadhyaya Jn)", "category": "retiring_room", "distanceM": 50, "address": "Platform 1, DDU / Mughalsarai Junction", "hourly": True},
+        {"name": "Hotel Mughalsarai Plaza", "category": "hotel", "distanceM": 400, "address": "GT Road, Near DDU Junction", "hourly": True},
+    ],
+    "HWH": [
+        {"name": "IRCTC Retiring Rooms & Yatri Niwas (Howrah Jn)", "category": "retiring_room", "distanceM": 50, "address": "Old & New Complex, Howrah Junction", "hourly": True},
+        {"name": "Hotel Howrah Bridge View", "category": "hotel", "distanceM": 500, "address": "Station Road, Howrah", "hourly": True},
+    ],
+}
 
 _CACHE: Dict[Tuple[str, int, float, float], Tuple[float, Dict[str, Any]]] = {}
 
@@ -137,6 +185,71 @@ def _build_overpass_query(lat_f: float, lon_f: float, rad: int, timeout_s: float
     return f"[out:json][timeout:{q_timeout}];({''.join(clauses)});out center tags;"
 
 
+def _build_booking_links(station: str, station_name: Optional[str]) -> List[Dict[str, str]]:
+    label = (station_name or station or "railway station").strip()
+    q_hotels = urllib.parse.quote_plus(f"hotels near {label} railway station")
+    q_hourly = urllib.parse.quote_plus(f"hourly rooms near {label} railway station")
+    return [
+        {
+            "label": "IRCTC Retiring Rooms (Station Hourly/Day)",
+            "url": IRCTC_RETIRING_ROOMS_URL,
+            "kind": "irctc",
+        },
+        {
+            "label": f"Google Hotels near {label}",
+            "url": f"https://www.google.com/travel/hotels?q={q_hotels}",
+            "kind": "hotels",
+        },
+        {
+            "label": f"Hourly Rooms near {label}",
+            "url": f"https://www.google.com/search?q={q_hourly}",
+            "kind": "hourly",
+        },
+        {
+            "label": f"Open {label} Hotels in Maps",
+            "url": f"https://www.google.com/maps/search/?api=1&query={q_hotels}",
+            "kind": "maps",
+        },
+    ]
+
+
+def _build_waiting_rooms(station: str, station_name: Optional[str]) -> List[Dict[str, Any]]:
+    stn = str(station or "").strip().upper()
+    label = (station_name or stn or "Interchange").strip()
+    curated = CURATED_STATION_STAYS.get(stn)
+    if not curated:
+        curated = [
+            {
+                "name": f"IRCTC Retiring Rooms & Waiting Hall ({label})",
+                "category": "retiring_room",
+                "distanceM": 50,
+                "address": f"Inside {label} Railway Station (PNR required for IRCTC Retiring Room)",
+                "hourly": True,
+            }
+        ]
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(curated):
+        is_rr = item.get("category") == "retiring_room"
+        q = urllib.parse.quote_plus(f"{item['name']} {label}")
+        booking_url = IRCTC_RETIRING_ROOMS_URL if is_rr else f"https://www.google.com/travel/hotels?q={q}"
+        out.append(
+            {
+                "id": f"curated/{stn}/{idx}",
+                "name": item["name"],
+                "category": item["category"],
+                "distanceM": item["distanceM"],
+                "address": item["address"],
+                "hourly": bool(item.get("hourly", False)),
+                "bookingUrl": booking_url,
+                "mapsUrl": f"https://www.google.com/maps/search/?api=1&query={q}",
+                "source": "curated-station-directory",
+                "isCurated": True,
+                "availabilityVerified": False,
+            }
+        )
+    return out
+
+
 def _base_response(
     station: str,
     station_name: Optional[str],
@@ -166,6 +279,8 @@ def _base_response(
         "status": status,
         "fetchedAt": datetime.now(timezone.utc).isoformat(),
         "hotels": hotels,
+        "waitingRooms": _build_waiting_rooms(station, station_name),
+        "bookingLinks": _build_booking_links(station, station_name),
     }
 
 
@@ -341,6 +456,7 @@ def find_nearby_hotels(
         seen.add(dedup_key)
         phone_raw = str(tags.get("phone") or tags.get("contact:phone") or "").strip()
         website = _sanitize_http_url(tags.get("website") or tags.get("contact:website"))
+        q_name = urllib.parse.quote_plus(f"{name[:100]} {station_name or stn}")
         hotels.append(
             {
                 "id": f"{el_type}/{el_id}",
@@ -352,6 +468,8 @@ def find_nearby_hotels(
                 "address": _format_address(tags),
                 "phone": phone_raw[:40] if phone_raw else None,
                 "website": website,
+                "bookingUrl": website or f"https://www.google.com/travel/hotels?q={q_name}",
+                "mapsUrl": f"https://www.google.com/maps/search/?api=1&query={round(e_lat, 6)},{round(e_lon, 6)}",
             }
         )
 

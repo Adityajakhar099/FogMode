@@ -47,4 +47,38 @@ describe("api client error & timeout handling", () => {
     };
     await assert.rejects(() => api.health(), /timed out/i);
   });
+
+  it("stores manageToken per tripId, attaches X-Trip-Token only to matching trip, and clears on delete", async () => {
+    const store = new Map();
+    const origLS = globalThis.localStorage;
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k)
+    };
+    const seenHeaders = [];
+    try {
+      globalThis.fetch = async (url, opts) => {
+        seenHeaders.push({ url, headers: opts?.headers || {} });
+        if (url.endsWith("/trips") && opts?.method === "POST") {
+          return { ok: true, status: 201, json: async () => ({ tripId: "trip-1", manageToken: "secret-tok-1" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      };
+      await api.createTrip({});
+      await api.patchTrip("trip-1", { fog: "clear" });
+      await api.patchTrip("trip-2", { fog: "clear" });
+      await api.getTrip("trip-1");
+      await api.deleteTrip("trip-1");
+      await api.patchTrip("trip-1", { fog: "dense" });
+
+      assert.equal(seenHeaders[1].headers["X-Trip-Token"], "secret-tok-1");
+      assert.equal(seenHeaders[2].headers["X-Trip-Token"], undefined);
+      assert.equal(seenHeaders[3].headers["X-Trip-Token"], undefined);
+      assert.equal(seenHeaders[4].headers["X-Trip-Token"], "secret-tok-1");
+      assert.equal(seenHeaders[5].headers["X-Trip-Token"], undefined);
+    } finally {
+      globalThis.localStorage = origLS;
+    }
+  });
 });

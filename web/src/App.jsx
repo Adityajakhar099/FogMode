@@ -1,13 +1,19 @@
 import React, { useEffect, useRef, useState } from "react";
+import gsap from "gsap";
 import {
   AlertTriangle,
   ArrowRight,
   Bell,
+  Clock,
   CloudFog,
+  Eye,
+  EyeOff,
   FastForward,
+  History,
   LogOut,
   MapPin,
   MessageSquare,
+  Moon,
   Pause,
   Play,
   PlusCircle,
@@ -15,7 +21,10 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Sun,
   Train,
+  Trash2,
+  User,
   WifiOff
 } from "lucide-react";
 import {
@@ -40,10 +49,13 @@ import {
   signUp
 } from "./auth";
 import JourneyMap from "./JourneyMap";
+import HeroViaduct from "./HeroViaduct";
+import ThemeLoader from "./ThemeLoader";
 import {
   classifyDataFreshness,
   computeJourneyGap,
   dedupeUncertaintyReasons,
+  evaluateStayNeed,
   fmtCachedTime,
   fmtClock,
   fmtMinutes,
@@ -76,16 +88,45 @@ function fmtLiveDelay(d) {
 }
 
 export default function App() {
-  // Authentication state (Cognito public client; tokens kept in sessionStorage only)
-  const authConfigured = isAuthConfigured();
-  const [session, setSession] = useState(() => (authConfigured ? loadSession() : null));
+  // Authentication disabled — open direct access to Journey Planner
+  const authConfigured = false;
+  const [session, setSession] = useState(null);
   const [authView, setAuthView] = useState("signin"); // "signin" | "signup" | "confirm"
+  const [authName, setAuthName] = useState("");
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
+  const [authConfirmPassword, setAuthConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [authCode, setAuthCode] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [authNotice, setAuthNotice] = useState("");
   const [savedTrips, setSavedTrips] = useState([]);
+  const [userProfile, setUserProfile] = useState(null);
+  const [searchHistory, setSearchHistory] = useState([]);
+  const [profileNameInput, setProfileNameInput] = useState("");
+  const [profilePaceInput, setProfilePaceInput] = useState("normal");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileSavedMsg, setProfileSavedMsg] = useState("");
+  const pendingDisplayNameRef = useRef("");
+  const plannerSectionRef = useRef(null);
+  const appRootRef = useRef(null);
+  const isTestEnv = typeof import.meta !== "undefined" && import.meta.env?.MODE === "test";
+  const [bootLoading, setBootLoading] = useState(!isTestEnv);
+  // User-controlled Light / Dark theme (triggers sunset/sunrise animation in HeroViaduct)
+  const [isDark, setIsDark] = useState(false);
+
+  const toggleTheme = () => setIsDark((prev) => !prev);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.body.classList.toggle("dark-theme", isDark);
+    document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
+    return () => {
+      document.body.classList.remove("dark-theme");
+      document.documentElement.removeAttribute("data-theme");
+    };
+  }, [isDark]);
 
   const [apiOk, setApiOk] = useState(null);
   const [mode, setMode] = useState("live"); // "live" | "demo"
@@ -164,6 +205,11 @@ export default function App() {
         setTripId(null);
         setData(null);
         setSavedTrips([]);
+    setUserProfile(null);
+    setSearchHistory([]);
+    setProfileNameInput("");
+    setProfileSavedMsg("");
+    setMode("live");
         setEmail("");
         setDemoForm((prev) => ({ ...prev, email: "" }));
         setTrain1Data(null);
@@ -255,8 +301,9 @@ export default function App() {
     }
   };
 
-  const loadTrain2 = async (tnoOverride) => {
+  const loadTrain2 = async (tnoOverride, interchangeOverride) => {
     const tno = (tnoOverride ?? train2No).trim();
+    const targetInter = interchangeOverride ?? interchangeStn;
     if (!tno) return;
     setLoadingT2(true);
     setError("");
@@ -264,7 +311,7 @@ export default function App() {
       const res = await api.railradarTrain(tno, true);
       setTrain2Data(res);
       const list = res.halts || [];
-      const idx = list.findIndex((h) => h.code === interchangeStn);
+      const idx = list.findIndex((h) => h.code === targetInter);
       if (idx >= 0 && idx < list.length - 1) {
         setDestStn(list[list.length - 1].code);
       } else {
@@ -275,6 +322,43 @@ export default function App() {
       setError(`Train ${tno}: ${err.message}`);
     } finally {
       setLoadingT2(false);
+    }
+  };
+
+  const handleHeroQuickSearch = async (e) => {
+    e.preventDefault();
+    setError("");
+    const t1 = train1No.trim();
+    const t2 = train2No.trim();
+    if (!t1) return;
+    setLoadingT1(true);
+    let chosenInter = interchangeStn;
+    try {
+      const res = await api.railradarTrain(t1, true);
+      setTrain1Data(res);
+      const list = res.halts || [];
+      if (list.length >= 2) {
+        const defaultBoard = list[0].code;
+        const preferred = list.find((h, i) => i > 0 && (h.code === "PRYJ" || h.code === "CNB"));
+        chosenInter = preferred
+          ? preferred.code
+          : list[Math.min(list.length - 1, Math.max(1, Math.floor(list.length / 2)))].code;
+        setBoardingStn(defaultBoard);
+        setInterchangeStn(chosenInter);
+      }
+    } catch (err) {
+      setTrain1Data(null);
+      setError(`Train ${t1}: ${err.message}`);
+      setLoadingT1(false);
+      return;
+    } finally {
+      setLoadingT1(false);
+    }
+    if (t2 && chosenInter) {
+      await loadTrain2(t2, chosenInter);
+    }
+    if (plannerSectionRef.current && typeof plannerSectionRef.current.scrollIntoView === "function") {
+      plannerSectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   };
 
@@ -495,19 +579,108 @@ export default function App() {
     }
   };
 
-  // Pre-fill alert email from authenticated account & fetch user's saved trips
+  const refreshUserHistory = async () => {
+    if (!authConfigured || !session) return;
+    try {
+      const me = await api.getProfile();
+      if (me?.profile) {
+        setUserProfile(me.profile);
+        setProfileNameInput(me.profile.displayName || "");
+        setProfilePaceInput(me.profile.defaultPace || "normal");
+        if (me.profile.defaultPace) setPace(me.profile.defaultPace);
+      }
+      if (Array.isArray(me?.searchHistory)) setSearchHistory(me.searchHistory);
+      if (Array.isArray(me?.trips)) setSavedTrips(me.trips);
+    } catch {
+      api
+        .listTrips()
+        .then((res) => setSavedTrips(res.trips || []))
+        .catch(() => {});
+    }
+  };
+
+  // Pre-fill alert email from authenticated account & sync DynamoDB user profile + history
   useEffect(() => {
     if (session?.email) {
       setEmail((prev) => prev || session.email);
       setDemoForm((prev) => (prev.email ? prev : { ...prev, email: session.email }));
     }
     if (authConfigured && session && !tripId) {
-      api
-        .listTrips()
-        .then((res) => setSavedTrips(res.trips || []))
-        .catch(() => {});
+      if (pendingDisplayNameRef.current) {
+        const nm = pendingDisplayNameRef.current;
+        pendingDisplayNameRef.current = "";
+        api
+          .updateProfile({ displayName: nm })
+          .catch(() => {})
+          .finally(() => refreshUserHistory());
+      } else {
+        refreshUserHistory();
+      }
     }
   }, [authConfigured, session, tripId]);
+
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    setSavingProfile(true);
+    setProfileSavedMsg("");
+    setError("");
+    try {
+      const res = await api.updateProfile({
+        displayName: profileNameInput.trim(),
+        defaultPace: profilePaceInput
+      });
+      if (res?.profile) {
+        setUserProfile(res.profile);
+        setPace(res.profile.defaultPace || "normal");
+      }
+      setProfileSavedMsg("Profile saved to database.");
+    } catch (err) {
+      setError(err?.message || "Could not save profile.");
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleClearHistory = async () => {
+    setError("");
+    try {
+      await api.clearSearchHistory();
+      setSearchHistory([]);
+    } catch (err) {
+      setError(err?.message || "Could not clear search history.");
+    }
+  };
+
+  const handleReplayHistoryItem = async (item) => {
+    setError("");
+    if (item.tripId) {
+      const existing = savedTrips.find((t) => t.tripId === item.tripId);
+      if (existing) {
+        setTripId(item.tripId);
+        return;
+      }
+    }
+    if (item.mode === "sim") {
+      setMode("demo");
+      setDemoForm((prev) => ({
+        ...prev,
+        leg1Train: item.leg1Train || prev.leg1Train,
+        leg2Train: item.leg2Train || prev.leg2Train,
+        transferStn: item.transferStn || prev.transferStn,
+        destStn: item.destStn || prev.destStn,
+        scenario: item.scenario || prev.scenario
+      }));
+      return;
+    }
+    setMode("live");
+    if (item.leg1Train) {
+      setTrain1No(item.leg1Train);
+      await loadTrain1(item.leg1Train);
+    }
+    if (item.leg2Train) {
+      setTrain2No(item.leg2Train);
+    }
+  };
 
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
@@ -520,9 +693,21 @@ export default function App() {
         localStorage.removeItem(CACHE_KEY);
         setSession(s);
         setAuthPassword("");
+        setShowPassword(false);
       } else if (authView === "signup") {
+        if (authPassword !== authConfirmPassword) {
+          setError("Passwords do not match. Please re-enter the same password.");
+          setAuthBusy(false);
+          return;
+        }
         await signUp(authEmail, authPassword);
+        if (authName.trim()) {
+          pendingDisplayNameRef.current = authName.trim();
+        }
         setAuthPassword("");
+        setAuthConfirmPassword("");
+        setShowPassword(false);
+        setShowConfirmPassword(false);
         setAuthView("confirm");
         setAuthNotice("Account created. Check your email for the verification code.");
       } else if (authView === "confirm") {
@@ -545,6 +730,11 @@ export default function App() {
     setTripId(null);
     setData(null);
     setSavedTrips([]);
+    setUserProfile(null);
+    setSearchHistory([]);
+    setProfileNameInput("");
+    setProfileSavedMsg("");
+    setMode("live");
     setEmail("");
     setDemoForm((prev) => ({ ...prev, email: "" }));
     setTrain1Data(null);
@@ -639,6 +829,7 @@ export default function App() {
     platformChanges,
     safeTransferIdx
   );
+  const stayNeed = evaluateStayNeed(activeTrip);
 
   const chartData = snapshots.map((s, idx) => ({
     time: isSim ? fmtClock(s.nowMin) : `Check ${idx + 1}`,
@@ -649,17 +840,94 @@ export default function App() {
   const paceMult = pace === "easy" ? 0.75 : pace === "slow" ? 1.5 : 1.0;
   const estMct = Math.round(mctBase * paceMult);
 
+  useEffect(() => {
+    if (!bootLoading) return;
+    const t = setTimeout(() => setBootLoading(false), 680);
+    return () => clearTimeout(t);
+  }, [bootLoading]);
+
+  // GSAP entrance & mode-switch choreography (respects reduced motion)
+  useEffect(() => {
+    if (!appRootRef.current) return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      return;
+    }
+    const ctx = gsap.context(() => {
+      if (!trip) {
+        gsap.fromTo(
+          ".hero-title",
+          { y: 24, opacity: 0 },
+          { y: 0, opacity: 1, duration: 0.65, ease: "power3.out", overwrite: "auto", clearProps: "transform" }
+        );
+        gsap.fromTo(
+          ".hero-subtitle",
+          { y: 16, opacity: 0 },
+          { y: 0, opacity: 1, duration: 0.55, delay: 0.1, ease: "power3.out", overwrite: "auto", clearProps: "transform" }
+        );
+        gsap.fromTo(
+          ".hero-search-pill",
+          { y: 18, opacity: 0, scale: 0.97 },
+          { y: 0, opacity: 1, scale: 1, duration: 0.6, delay: 0.16, ease: "back.out(1.4)", overwrite: "auto", clearProps: "transform" }
+        );
+        gsap.fromTo(
+          ".partner-logo",
+          { y: 10, opacity: 0 },
+          { y: 0, opacity: 1, duration: 0.45, stagger: 0.06, delay: 0.22, ease: "power2.out", overwrite: "auto", clearProps: "transform" }
+        );
+        gsap.fromTo(
+          ".step-card, .card",
+          { y: 20, opacity: 0 },
+          { y: 0, opacity: 1, duration: 0.52, stagger: 0.08, delay: 0.18, ease: "power3.out", overwrite: "auto", clearProps: "transform" }
+        );
+      } else {
+        gsap.fromTo(
+          ".risk-banner",
+          { y: -10, opacity: 0, scale: 0.98 },
+          { y: 0, opacity: 1, scale: 1, duration: 0.45, ease: "power3.out", overwrite: "auto", clearProps: "transform" }
+        );
+        gsap.fromTo(
+          ".left-panel .compact-card",
+          { x: -16, opacity: 0 },
+          { x: 0, opacity: 1, duration: 0.42, stagger: 0.055, ease: "power2.out", overwrite: "auto", clearProps: "transform" }
+        );
+      }
+    }, appRootRef);
+    return () => ctx.revert();
+  }, [mode, Boolean(trip)]);
+
   return (
-    <div>
+    <div ref={appRootRef} data-theme={isDark ? "dark" : "light"}>
+      <ThemeLoader
+        visible={bootLoading || loading}
+        label={
+          loading
+            ? mode === "demo"
+              ? "Launching Fog Scenario..."
+              : "Analyzing Live Trains & Route Fog..."
+            : "Preparing Fog Mode..."
+        }
+        sublabel={
+          loading
+            ? "Calculating two-train connection probability & Open-Meteo visibility"
+            : "Indian Railways connection protection · Winter fog intelligence"
+        }
+      />
       <header className="topbar">
-        <div className="brand">
-          <CloudFog size={28} color="#FF9900" aria-hidden="true" />
-          <div>
-            <h1>Fog Mode</h1>
-            <span>Automatic Two-Train Connection Protection</span>
+        <div className="topbar-left">
+          <div
+            className="brand"
+            onClick={() => {
+              if (!trip) {
+                setMode("live");
+                setError("");
+              }
+            }}
+          >
+            <CloudFog size={24} color="#f22c66" aria-hidden="true" />
+            <div>
+              <h1>FogMode</h1>
+            </div>
           </div>
-        </div>
-        <div className="topbar-right">
           {!trip && (!authConfigured || Boolean(session)) && (
             <div className="mode-switch" role="tablist" aria-label="Tracking Mode">
               <button
@@ -686,8 +954,39 @@ export default function App() {
               >
                 Demo Simulator
               </button>
+              {authConfigured && session && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "history"}
+                  className={`mode-btn ${mode === "history" ? "active" : ""}`}
+                  onClick={() => {
+                    setMode("history");
+                    setError("");
+                    refreshUserHistory();
+                  }}
+                >
+                  History ({savedTrips.length + searchHistory.length})
+                </button>
+              )}
             </div>
           )}
+        </div>
+        <div className="topbar-right">
+          <button
+            type="button"
+            className="theme-toggle-btn"
+            onClick={toggleTheme}
+            title={isDark ? "Switch to Light Mode (Sunrise)" : "Switch to Dark Mode (Sunset)"}
+            aria-label={isDark ? "Switch to Light theme" : "Switch to Dark theme"}
+          >
+            {isDark ? (
+              <Moon size={13} color="#fde68a" aria-hidden="true" />
+            ) : (
+              <Sun size={13} color="#f22c66" aria-hidden="true" />
+            )}
+            <span>{isDark ? "Dark" : "Light"}</span>
+          </button>
           {apiOk === true && <span className="pill ok">API Connected</span>}
           {apiOk === false && <span className="pill offline">Server Offline</span>}
           {offlineMode && (
@@ -695,9 +994,41 @@ export default function App() {
               <WifiOff size={13} aria-hidden="true" /> Cached {fmtCachedTime(data?.cachedAt)}
             </span>
           )}
+          {!trip && (
+            <button
+              type="button"
+              className="nav-pill-outline"
+              onClick={() => {
+                setMode(mode === "demo" ? "live" : "demo");
+                setError("");
+                if (plannerSectionRef.current && typeof plannerSectionRef.current.scrollIntoView === "function") {
+                  plannerSectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+                }
+              }}
+            >
+              {mode === "demo" ? "Live Planner" : "Quick Demo"}
+            </button>
+          )}
           {session?.email && (
             <>
-              <span className="pill">{session.email}</span>
+              <span className="pill">
+                <User size={13} aria-hidden="true" /> {userProfile?.displayName || session.email}
+              </span>
+              {trip && (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={() => {
+                    setAutoPlay(false);
+                    setTripId(null);
+                    setData(null);
+                    setMode("history");
+                    refreshUserHistory();
+                  }}
+                >
+                  <History size={13} aria-hidden="true" /> History
+                </button>
+              )}
               <button type="button" className="btn btn-outline btn-sm" onClick={handleSignOut}>
                 Sign Out
               </button>
@@ -738,6 +1069,18 @@ export default function App() {
                 : "Sign in to track your personal two-train journeys and receive SNS delay alerts."}
             </p>
             <form onSubmit={handleAuthSubmit}>
+              {authView === "signup" && (
+                <label className="auth-field">
+                  Full Name
+                  <input
+                    type="text"
+                    autoComplete="name"
+                    value={authName}
+                    onChange={(e) => setAuthName(e.target.value)}
+                    placeholder="e.g. Aditya Jakhar"
+                  />
+                </label>
+              )}
               <label className="auth-field">
                 Email
                 <input
@@ -750,18 +1093,66 @@ export default function App() {
                 />
               </label>
               {authView !== "confirm" && (
-                <label className="auth-field">
-                  Password
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    autoComplete={authView === "signin" ? "current-password" : "new-password"}
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                    placeholder="At least 8 chars, upper, lower & number"
-                  />
-                </label>
+                <div className="auth-field auth-field-group">
+                  <label htmlFor="auth-password">Password</label>
+                  <div className="password-input-wrap">
+                    <input
+                      id="auth-password"
+                      type={showPassword ? "text" : "password"}
+                      required
+                      minLength={8}
+                      autoComplete={authView === "signin" ? "current-password" : "new-password"}
+                      value={authPassword}
+                      onChange={(e) => setAuthPassword(e.target.value)}
+                      placeholder="At least 8 chars, upper, lower & number"
+                    />
+                    <button
+                      type="button"
+                      className="password-eye-btn"
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      title={showPassword ? "Hide password" : "Show password"}
+                      onClick={() => setShowPassword((v) => !v)}
+                    >
+                      {showPassword ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {authView === "signup" && (
+                <div className="auth-field auth-field-group">
+                  <label htmlFor="auth-confirm-password">Confirm Password</label>
+                  <div className="password-input-wrap">
+                    <input
+                      id="auth-confirm-password"
+                      type={showConfirmPassword ? "text" : "password"}
+                      required
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={authConfirmPassword}
+                      onChange={(e) => setAuthConfirmPassword(e.target.value)}
+                      placeholder="Re-enter your password"
+                    />
+                    <button
+                      type="button"
+                      className="password-eye-btn"
+                      aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                      title={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                      onClick={() => setShowConfirmPassword((v) => !v)}
+                    >
+                      {showConfirmPassword ? (
+                        <EyeOff size={17} aria-hidden="true" />
+                      ) : (
+                        <Eye size={17} aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                  {authConfirmPassword && authPassword !== authConfirmPassword && (
+                    <span className="field-error-hint">Passwords do not match</span>
+                  )}
+                  {authConfirmPassword && authPassword === authConfirmPassword && (
+                    <span className="field-ok-hint">Passwords match</span>
+                  )}
+                </div>
               )}
               {authView === "confirm" && (
                 <label className="auth-field">
@@ -787,12 +1178,32 @@ export default function App() {
                         : "Confirm Email"}
                 </button>
                 {authView === "signin" && (
-                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { setAuthView("signup"); setError(""); }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => {
+                      setAuthView("signup");
+                      setAuthConfirmPassword("");
+                      setShowPassword(false);
+                      setShowConfirmPassword(false);
+                      setError("");
+                    }}
+                  >
                     Need an account? Sign up
                   </button>
                 )}
                 {authView !== "signin" && (
-                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { setAuthView("signin"); setError(""); }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => {
+                      setAuthView("signin");
+                      setAuthConfirmPassword("");
+                      setShowPassword(false);
+                      setShowConfirmPassword(false);
+                      setError("");
+                    }}
+                  >
                     Back to sign in
                   </button>
                 )}
@@ -804,15 +1215,106 @@ export default function App() {
           </section>
         </main>
       ) : !trip ? (
-        <main className="container">
-          {!authConfigured && (
-            <div className="demo-bar" role="status">
-              <span style={{ fontSize: "0.82rem" }}>
-                <strong>Local/unconfigured auth mode:</strong> <code>VITE_COGNITO_CLIENT_ID</code> is not set in this build.
-                Protected API endpoints require Cognito authentication in production.
-              </span>
+        <>
+          {/* EDITORIAL HERO SECTION (Trainy-inspired) */}
+          <section className="hero-section">
+            <div className="hero-inner">
+              <h2 className="hero-title">
+                {mode === "demo" ? "REPLAY WINTER FOG DISRUPTIONS" : "PROTECT YOUR NEXT TRAIN CONNECTION"}
+              </h2>
+              <p className="hero-subtitle">
+                {mode === "demo"
+                  ? "Simulate live winter fog delays, stale feeds, and proactive missed-connection alerts in 30 seconds."
+                  : "Live Indian Railways delay tracking, winter fog intelligence, and proactive missed-connection alerts."}
+              </p>
+
+              {mode === "live" ? (
+                <form className="hero-search-pill" onSubmit={handleHeroQuickSearch}>
+                  <div className="hero-pill-field">
+                    <span className="hero-pill-kicker">First Train</span>
+                    <input
+                      aria-label="Quick Train 1 number"
+                      value={train1No}
+                      onChange={(e) => setTrain1No(e.target.value)}
+                      placeholder="e.g. 12424"
+                    />
+                  </div>
+                  <span className="hero-pill-divider" aria-hidden="true" />
+                  <div className="hero-pill-field">
+                    <span className="hero-pill-kicker">Connecting Train</span>
+                    <input
+                      aria-label="Quick Train 2 number"
+                      value={train2No}
+                      onChange={(e) => setTrain2No(e.target.value)}
+                      placeholder="e.g. 12310"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="hero-pill-submit"
+                    aria-label="Search train routes"
+                    disabled={loadingT1 || loadingT2}
+                  >
+                    {loadingT1 || loadingT2 ? (
+                      <span className="fm-spinner fm-spinner-light" aria-hidden="true" />
+                    ) : (
+                      <Search size={18} aria-hidden="true" />
+                    )}
+                  </button>
+                </form>
+              ) : (
+                <div className="hero-search-pill">
+                  <div className="hero-pill-field">
+                    <input
+                      aria-label="Quick demo email"
+                      type="email"
+                      value={demoForm.email}
+                      onChange={(e) => setDemoForm({ ...demoForm, email: e.target.value })}
+                      placeholder="Alert Gmail (optional, e.g. you@gmail.com)"
+                    />
+                  </div>
+                  <span className="hero-pill-divider" aria-hidden="true" />
+                  <div className="hero-pill-field">
+                    <input
+                      readOnly
+                      aria-label="Selected demo scenario"
+                      value={scenarios.find((s) => s.name === demoForm.scenario)?.title || "Winter Fog Patch"}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="hero-pill-submit"
+                    onClick={() => {
+                      if (plannerSectionRef.current && typeof plannerSectionRef.current.scrollIntoView === "function") {
+                        plannerSectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+                      }
+                    }}
+                  >
+                    <FastForward size={17} aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+              <div className="hero-quick-hint">
+                Enter your two train numbers above or customize stations, pace &amp; alerts below
+              </div>
             </div>
-          )}
+
+            <HeroViaduct isDark={isDark} />
+          </section>
+
+          {/* CAPABILITY / PARTNER STRIP */}
+          <div className="partner-strip" aria-label="Powered by railway and cloud services">
+            <div className="partner-strip-inner">
+              <span className="partner-logo"><span className="partner-dot" /> RailRadar Live</span>
+              <span className="partner-logo"><span className="partner-dot" /> Open-Meteo Fog</span>
+              <span className="partner-logo"><span className="partner-dot" /> AWS EventBridge</span>
+              <span className="partner-logo"><span className="partner-dot" /> Amazon SNS</span>
+              <span className="partner-logo"><span className="partner-dot" /> IRCTC Retiring Rooms</span>
+              <span className="partner-logo"><span className="partner-dot" /> OpenRailwayMap</span>
+            </div>
+          </div>
+
+          <main className="container" ref={plannerSectionRef}>
           {error && (
             <div className="error-box" role="alert">
               {error}
@@ -862,7 +1364,150 @@ export default function App() {
               )}
             </section>
           )}
-          {mode === "live" ? (
+          {mode === "history" ? (
+            <>
+              {/* USER PROFILE & SESSION CARD (STORED IN DYNAMODB UsersTable) */}
+              <section className="step-card">
+                <div className="step-header">
+                  <div className="step-title">
+                    <User size={18} color="#0B57D0" aria-hidden="true" /> My Account & Session
+                  </div>
+                  <span className="badge live">Saved in AWS DynamoDB</span>
+                </div>
+                <form onSubmit={handleSaveProfile}>
+                  <div className="form-grid" style={{ marginTop: 0 }}>
+                    <label>
+                      Full Name
+                      <input
+                        value={profileNameInput}
+                        onChange={(e) => setProfileNameInput(e.target.value)}
+                        placeholder="Your name"
+                      />
+                    </label>
+                    <label>
+                      Verified Email
+                      <input value={userProfile?.email || session?.email || ""} disabled />
+                    </label>
+                    <label>
+                      Default Platform-Change Pace
+                      <select
+                        value={profilePaceInput}
+                        onChange={(e) => setProfilePaceInput(e.target.value)}
+                      >
+                        <option value="easy">Easy (0.75x)</option>
+                        <option value="normal">Normal (1.0x)</option>
+                        <option value="slow">Slow (1.5x — elders / wheelchair)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    <button type="submit" className="btn btn-primary btn-sm" disabled={savingProfile}>
+                      {savingProfile ? "Saving..." : "Save Profile"}
+                    </button>
+                    {profileSavedMsg && <span className="badge live">{profileSavedMsg}</span>}
+                    {userProfile?.lastLoginAt && (
+                      <span className="muted" style={{ fontSize: "0.78rem" }}>
+                        Last sign-in: {new Date(userProfile.lastLoginAt).toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+                </form>
+              </section>
+
+              {/* PAST & ACTIVE JOURNEYS */}
+              <section className="step-card">
+                <div className="step-header">
+                  <div className="step-title">
+                    <History size={18} color="#0B57D0" aria-hidden="true" /> Past & Active Journeys ({savedTrips.length})
+                  </div>
+                  <button type="button" className="btn btn-outline btn-sm" onClick={refreshUserHistory}>
+                    <RefreshCw size={13} aria-hidden="true" /> Refresh
+                  </button>
+                </div>
+                {savedTrips.length === 0 ? (
+                  <p className="muted" style={{ margin: 0 }}>
+                    No journeys recorded yet. Start watching a live or demo journey and it will appear here.
+                  </p>
+                ) : (
+                  savedTrips.map((st) => {
+                    const isActive = st.status === "ACTIVE";
+                    const pct = st.lastP != null ? `${Math.round(Number(st.lastP) * 100)}%` : "—";
+                    const createdLabel = st.originEpoch
+                      ? new Date(Number(st.originEpoch) * 1000).toLocaleString()
+                      : "";
+                    return (
+                      <div key={st.tripId} className="option-item">
+                        <div>
+                          <div style={{ fontWeight: 700, color: "var(--text)", fontSize: "0.9rem" }}>
+                            {st.leg1?.train} → {st.transferStn} → {st.leg2?.train} ({st.destStn})
+                          </div>
+                          <div className="muted" style={{ fontSize: "0.78rem" }}>
+                            {st.provider === "sim" ? `Demo (${st.scenario})` : "Live RailRadar"} · Risk:{" "}
+                            <strong>{st.state || "UNKNOWN"}</strong> ({pct})
+                            {createdLabel ? ` · ${createdLabel}` : ""}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className={`badge ${isActive ? "live" : ""}`}>
+                            {isActive ? "ACTIVE" : "ENDED"}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => setTripId(st.tripId)}
+                          >
+                            {isActive ? "Resume" : "View"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </section>
+
+              {/* PAST SEARCHES */}
+              <section className="step-card">
+                <div className="step-header">
+                  <div className="step-title">
+                    <Clock size={18} color="#FF9900" aria-hidden="true" /> Recent Searches ({searchHistory.length})
+                  </div>
+                  {searchHistory.length > 0 && (
+                    <button type="button" className="btn btn-danger btn-sm" onClick={handleClearHistory}>
+                      <Trash2 size={13} aria-hidden="true" /> Clear History
+                    </button>
+                  )}
+                </div>
+                {searchHistory.length === 0 ? (
+                  <p className="muted" style={{ margin: 0 }}>
+                    Every train lookup and journey search you run while signed in is automatically saved here.
+                  </p>
+                ) : (
+                  searchHistory.map((h) => (
+                    <div key={h.id || `${h.searchedAt}-${h.leg1Train}`} className="option-item">
+                      <div>
+                        <div style={{ fontWeight: 700, color: "var(--text)", fontSize: "0.88rem" }}>
+                          {h.kind === "train_lookup"
+                            ? `Train ${h.leg1Train}${h.leg1Name ? ` · ${h.leg1Name}` : ""}`
+                            : `${h.leg1Train} → ${h.transferStn} → ${h.leg2Train}${h.destStn ? ` (${h.destStn})` : ""}`}
+                        </div>
+                        <div className="muted" style={{ fontSize: "0.76rem" }}>
+                          {h.kind === "train_lookup" ? "Route Lookup" : h.mode === "sim" ? `Demo (${h.scenario})` : "Live Journey"}
+                          {h.searchedAt ? ` · ${new Date(h.searchedAt).toLocaleString()}` : ""}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() => handleReplayHistoryItem(h)}
+                      >
+                        Load Again
+                      </button>
+                    </div>
+                  ))
+                )}
+              </section>
+            </>
+          ) : mode === "live" ? (
             <form onSubmit={handleStartLiveTrip}>
               {/* STEP 1: TRAIN 1 */}
               <section className="step-card">
@@ -892,14 +1537,19 @@ export default function App() {
                       required
                     />
                   </label>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => loadTrain1()}
-                    disabled={loadingT1}
-                  >
-                    <Search size={15} /> {loadingT1 ? "Loading Route..." : "Load Route"}
-                  </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => loadTrain1()}
+                      disabled={loadingT1}
+                    >
+                      {loadingT1 ? (
+                        <span className="fm-spinner fm-spinner-light" aria-hidden="true" />
+                      ) : (
+                        <Search size={15} />
+                      )}{" "}
+                      {loadingT1 ? "Loading Route..." : "Load Route"}
+                    </button>
                 </div>
 
                 {train1Data && (
@@ -1011,7 +1661,12 @@ export default function App() {
                     onClick={() => loadTrain2()}
                     disabled={loadingT2 || !interchangeStn}
                   >
-                    <Search size={15} /> {loadingT2 ? "Loading Route..." : "Load Route"}
+                    {loadingT2 ? (
+                      <span className="fm-spinner fm-spinner-light" aria-hidden="true" />
+                    ) : (
+                      <Search size={15} />
+                    )}{" "}
+                    {loadingT2 ? "Loading Route..." : "Load Route"}
                   </button>
                 </div>
 
@@ -1091,7 +1746,7 @@ export default function App() {
                   </>
                 )}
                 {extraLegs.map((ex, idx) => (
-                  <div key={idx} className="compact-card" style={{ marginTop: 10, background: "#f8fafc" }}>
+                  <div key={idx} className="compact-card" style={{ marginTop: 10, background: "var(--strip-bg)" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
                       <strong style={{ fontSize: "0.82rem" }}>Connecting Train {idx + 3}</strong>
                       <button
@@ -1296,6 +1951,7 @@ export default function App() {
             </section>
           )}
         </main>
+        </>
       ) : (
         /* ===== 30% LEFT TEXTUAL INFO | 70% RIGHT INTERACTIVE LIVE RAILWAY MAP ===== */
         <div className="split-dashboard">
@@ -1307,18 +1963,25 @@ export default function App() {
             )}
 
             {subStatus === "pending_confirmation" && (
-              <div className="demo-bar" style={{ background: "#eef5ff", borderColor: "#b6d2fa" }}>
+              <div className="demo-bar" style={{ background: "var(--info-bg)", borderColor: "var(--info-border)" }}>
                 <Bell size={15} color="#0B57D0" />
                 <span style={{ fontSize: "0.8rem" }}>
                   <strong>Confirm your email:</strong> Click the AWS SNS confirmation link in your inbox.
                 </span>
               </div>
             )}
+            {(subStatus === "limit_reached" || subStatus === "error") && (
+              <div className="error-box" role="alert" style={{ fontSize: "0.8rem", marginBottom: 10 }}>
+                {subStatus === "limit_reached"
+                  ? "Email alert cap reached (5 active journeys). End an older active journey to receive Gmail alerts for this one."
+                  : "Could not attach email alerts via AWS SNS right now. Risk updates will still appear live on this dashboard."}
+              </div>
+            )}
 
             {isMultiLeg && (
               <div className="compact-card" style={{ padding: "10px 12px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
-                  <strong style={{ fontSize: "0.8rem", color: "#0B1F3A" }}>
+                  <strong style={{ fontSize: "0.8rem", color: "var(--text)" }}>
                     Multi-Leg Journey ({trip.legs.length} legs · {transfers.length} transfers)
                   </strong>
                   <span className="badge">
@@ -1464,7 +2127,7 @@ export default function App() {
                 </div>
               )}
               {activeTrip.leg1LiveMeta?.current_station_name && (
-                <div className="muted" style={{ marginTop: 4, color: "#0B57D0", fontWeight: 600, fontSize: "0.8rem" }}>
+                <div className="muted" style={{ marginTop: 4, color: "var(--link)", fontWeight: 600, fontSize: "0.8rem" }}>
                   <MapPin size={12} style={{ verticalAlign: "-2px" }} /> Near {activeTrip.leg1LiveMeta.current_station_name}
                   {activeTrip.leg1LiveMeta.platform ? ` · PF ${activeTrip.leg1LiveMeta.platform}` : ""}
                 </div>
@@ -1562,7 +2225,7 @@ export default function App() {
                 </div>
               )}
               {activeTrip.leg2LiveMeta?.current_station_name && (
-                <div className="muted" style={{ marginTop: 4, color: "#B45309", fontWeight: 600, fontSize: "0.8rem" }}>
+                <div className="muted" style={{ marginTop: 4, color: "var(--watch)", fontWeight: 600, fontSize: "0.8rem" }}>
                   <MapPin size={12} style={{ verticalAlign: "-2px" }} /> Near {activeTrip.leg2LiveMeta.current_station_name}
                   {activeTrip.leg2LiveMeta.platform ? ` · PF ${activeTrip.leg2LiveMeta.platform}` : ""}
                 </div>
@@ -1653,10 +2316,15 @@ export default function App() {
                   return (
                     <div key={`${opt.train}-${opt.depMin ?? 0}-${opt.dayOffset ?? 0}`} className="option-item" style={{ padding: "8px 10px" }}>
                       <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontWeight: 700, fontSize: "0.82rem", color: "#0B1F3A" }}>
+                        <div style={{ fontWeight: 700, fontSize: "0.82rem", color: "var(--text)" }}>
                           {opt.depLabel} · {opt.train} {opt.name}
                         </div>
                         <div className="muted" style={{ fontSize: "0.74rem" }}>
+                          From {opt.station || activeTrip.transferStn}
+                          {opt.estimatedDepartureDate || opt.departureDate
+                            ? ` on ${opt.estimatedDepartureDate || opt.departureDate}`
+                            : ""}
+                          {" · "}
                           {opt.statusVerified && opt.estimatedArrLabel
                             ? `Est. Arr ${opt.estimatedArrLabel} · `
                             : opt.estimatedArrLabel || opt.arrLabel
@@ -1679,7 +2347,10 @@ export default function App() {
                           {margin && <span className={`badge ${margin.tone}`}>{margin.label}</span>}
                         </div>
                       </div>
-                      <span className="badge">Wait ~{opt.waitMin}m</span>
+                      <span className="badge">
+                        Wait ~{opt.waitMin}m
+                        {opt.marginOverMctMin != null ? ` (+${Math.round(Number(opt.marginOverMctMin))}m margin)` : ""}
+                      </span>
                     </div>
                   );
                 })
@@ -1690,12 +2361,21 @@ export default function App() {
               )}
             </div>
 
-            {/* NEARBY HOTEL LOCATIONS (OpenStreetMap Overpass — on demand) */}
-            <div className="compact-card">
+            {/* INTERCHANGE WAITING ROOMS & NEARBY HOTELS (Case 1: Missed/At-Risk, Case 2: Long Wait) */}
+            <div
+              className={`compact-card${
+                stayNeed.recommended ? ` stay-card-${stayNeed.tone}` : ""
+              }`}
+            >
               <h3>
                 <span>
-                  <MapPin size={14} color="#0B57D0" aria-hidden="true" style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                  Nearby Hotels ({activeTrip.transferStn})
+                  <MapPin
+                    size={14}
+                    color={stayNeed.tone === "danger" ? "#b91c1c" : stayNeed.tone === "warn" ? "#b45309" : "#0B57D0"}
+                    aria-hidden="true"
+                    style={{ verticalAlign: "-2px", marginRight: 5 }}
+                  />
+                  {stayNeed.recommended ? stayNeed.title : `Nearby Hotels & Waiting Rooms (${activeTrip.transferStn})`}
                 </span>
                 <button
                   type="button"
@@ -1706,8 +2386,48 @@ export default function App() {
                   {hotelsLoading ? "Searching..." : "Find Nearby Hotels"}
                 </button>
               </h3>
+              {stayNeed.recommended && (
+                <div className={`stay-reason-banner stay-reason-${stayNeed.tone}`} role="note">
+                  <div style={{ fontWeight: 700, fontSize: "0.78rem", marginBottom: 2 }}>
+                    {stayNeed.reason === "MISSED_OR_AT_RISK"
+                      ? "Case 1 · Missed / High-Risk Connection Support"
+                      : "Case 2 · Long Interchange Wait Support"}
+                  </div>
+                  <div>{stayNeed.message}</div>
+                  <div className="stay-quick-links">
+                    <a
+                      href="https://www.rr.irctc.co.in/home"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="stay-book-pill primary"
+                    >
+                      Book IRCTC Retiring Room
+                    </a>
+                    <a
+                      href={`https://www.google.com/travel/hotels?q=${encodeURIComponent(
+                        `hotels near ${activeTrip.transferStn} railway station`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="stay-book-pill"
+                    >
+                      Book Nearby Hotel
+                    </a>
+                    <a
+                      href={`https://www.google.com/search?q=${encodeURIComponent(
+                        `hourly rooms near ${activeTrip.transferStn} railway station`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="stay-book-pill"
+                    >
+                      Hourly Rooms
+                    </a>
+                  </div>
+                </div>
+              )}
               {hotelsError && (
-                <p className="muted" role="alert" style={{ margin: "4px 0 0", fontSize: "0.78rem", color: "#b91c1c" }}>
+                <p className="muted" role="alert" style={{ margin: "4px 0 0", fontSize: "0.78rem", color: "var(--critical)" }}>
                   {hotelsError}
                 </p>
               )}
@@ -1720,28 +2440,39 @@ export default function App() {
                     hotelsData.hotels.map((h) => {
                       const safeUrl = getSafeHttpUrl(h.website);
                       const safeTel = getSafeTelHref(h.phone);
+                      const safeBookUrl = getSafeHttpUrl(h.bookingUrl);
                       return (
                         <div key={h.id} className="hotel-item">
                           <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ fontWeight: 700, fontSize: "0.8rem", color: "#0B1F3A" }}>{h.name}</div>
+                            <div style={{ fontWeight: 700, fontSize: "0.8rem", color: "var(--text)" }}>{h.name}</div>
                             <div className="muted" style={{ fontSize: "0.72rem" }}>
                               {String(h.category || "lodging").replace("_", " ")}
                               {h.address ? ` · ${h.address}` : ""}
                             </div>
-                            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 2 }}>
+                            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginTop: 3 }}>
                               {safeUrl && (
                                 <a
                                   href={safeUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  style={{ fontSize: "0.72rem", color: "#0B57D0" }}
+                                  style={{ fontSize: "0.72rem", color: "var(--link)" }}
                                 >
                                   Website
                                 </a>
                               )}
                               {safeTel && (
-                                <a href={safeTel} style={{ fontSize: "0.72rem", color: "#0B57D0" }}>
+                                <a href={safeTel} style={{ fontSize: "0.72rem", color: "var(--link)" }}>
                                   {h.phone}
+                                </a>
+                              )}
+                              {safeBookUrl && (
+                                <a
+                                  href={safeBookUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{ fontSize: "0.72rem", fontWeight: 700, color: "var(--safe)" }}
+                                >
+                                  Book / Check Rooms →
                                 </a>
                               )}
                               {h.lat != null && h.lon != null && (
@@ -1755,6 +2486,40 @@ export default function App() {
                         </div>
                       );
                     })
+                  ) : Array.isArray(hotelsData.waitingRooms) && hotelsData.waitingRooms.length > 0 ? (
+                    <div>
+                      <div className="muted" style={{ fontSize: "0.73rem", marginBottom: 4 }}>
+                        Live map lookup was unavailable — showing curated static directory of station waiting rooms &amp; nearby hotels at {activeTrip.transferStn} (availability not verified):
+                      </div>
+                      {hotelsData.waitingRooms.map((w) => {
+                        const safeBookUrl = getSafeHttpUrl(w.bookingUrl);
+                        return (
+                          <div key={w.id} className="hotel-item">
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: "0.8rem", color: "var(--text)" }}>
+                                {w.name}
+                                {w.hourly && <span className="hourly-tag">Hourly</span>}
+                              </div>
+                              <div className="muted" style={{ fontSize: "0.72rem" }}>
+                                {String(w.category || "waiting_room").replace("_", " ")}
+                                {w.address ? ` · ${w.address}` : ""}
+                              </div>
+                              {safeBookUrl && (
+                                <a
+                                  href={safeBookUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{ fontSize: "0.72rem", fontWeight: 700, color: "var(--safe)" }}
+                                >
+                                  Book Room →
+                                </a>
+                              )}
+                            </div>
+                            <span className="badge">{w.distanceM} m</span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
                     <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.78rem" }}>
                       {hotelsData.status === "COORDINATES_UNAVAILABLE"
@@ -1764,6 +2529,42 @@ export default function App() {
                           : "No nearby lodging locations were found within the search radius."}
                     </p>
                   )}
+                  {Array.isArray(hotelsData.waitingRooms) &&
+                    hotelsData.waitingRooms.length > 0 &&
+                    hotelsData.status === "OK" &&
+                    hotelsData.hotels?.length > 0 && (
+                      <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px dashed #cbd5e1" }}>
+                        <div style={{ fontWeight: 700, fontSize: "0.75rem", color: "var(--text)", marginBottom: 4 }}>
+                          Station Waiting Rooms (IRCTC Retiring Rooms)
+                        </div>
+                        {hotelsData.waitingRooms
+                          .filter((w) => w.category === "retiring_room")
+                          .map((w) => {
+                            const safeBookUrl = getSafeHttpUrl(w.bookingUrl);
+                            return (
+                              <div key={w.id} className="hotel-item">
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div style={{ fontWeight: 700, fontSize: "0.78rem", color: "var(--text)" }}>
+                                    {w.name} <span className="hourly-tag">Hourly</span>
+                                  </div>
+                                  <div className="muted" style={{ fontSize: "0.72rem" }}>{w.address}</div>
+                                  {safeBookUrl && (
+                                    <a
+                                      href={safeBookUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      style={{ fontSize: "0.72rem", fontWeight: 700, color: "var(--safe)" }}
+                                    >
+                                      Book on IRCTC →
+                                    </a>
+                                  )}
+                                </div>
+                                <span className="badge">{w.distanceM} m</span>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
                   <div className="muted" style={{ fontSize: "0.68rem", marginTop: 6 }}>
                     {hotelsData.attribution || "© OpenStreetMap contributors"}
                   </div>
@@ -1878,7 +2679,7 @@ export default function App() {
 
             {isSim && (
               <div className="map-demo-overlay">
-                <strong style={{ fontSize: "0.78rem", color: "#0B1F3A" }}>{fmtClock(trip.simNowMin)}</strong>
+                <strong style={{ fontSize: "0.78rem", color: "var(--text)" }}>{fmtClock(trip.simNowMin)}</strong>
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={handleTick}

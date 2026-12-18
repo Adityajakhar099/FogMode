@@ -1,9 +1,12 @@
 """TripApi Lambda — REST API for creating, inspecting, updating, ticking, and stopping trips."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -35,7 +38,7 @@ from common.observability import (
     log_event,
 )
 from common.providers import SCENARIO_DIR
-from common.recommend import RecommendationResult, recommend_services
+from common.recommend import RecommendationResult, clamp_eta_to_now_ist, recommend_services
 from common.sns_filters import ensure_email_subscription, remove_trip_from_email_subscription
 from common.weather import get_corridor_fog, load_stations
 
@@ -43,6 +46,7 @@ ddb = boto3.resource("dynamodb")
 TRIPS = ddb.Table(os.environ["TRIPS_TABLE"])
 SNAPS = ddb.Table(os.environ["SNAPSHOTS_TABLE"])
 TIMETABLE = ddb.Table(os.environ["TIMETABLE_TABLE"])
+USERS = ddb.Table(os.environ["USERS_TABLE"]) if os.environ.get("USERS_TABLE") else None
 sns = boto3.client("sns")
 scheduler = boto3.client("scheduler")
 lam = boto3.client("lambda")
@@ -58,6 +62,10 @@ RATE_LIMIT_PREFIX = "RATELIMIT#"
 MAX_USER_TRIP_PAGES = 10
 MAX_RAILRADAR_REQ_PER_MIN = 20
 MAX_OVERPASS_REQ_PER_MIN = 10
+MAX_TRIP_CREATE_PER_MIN = 10
+MAX_TRIP_MUTATE_PER_MIN = 20
+MAX_SNS_SUB_PER_MIN = 3
+MAX_SNS_EMAIL_PER_MIN = 2
 MAX_LEGS = 4
 _OVERALL_STATE_RANK = {"SAFE": 0, "UNKNOWN": 1, "WATCH": 2, "AT_RISK": 3, "CRITICAL": 4, "DISRUPTED": 5}
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -157,12 +165,70 @@ def _query_user_trips(user_id: str) -> List[Dict[str, Any]]:
     return items
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, str(default))))
+    except ValueError:
+        return default
+
+
+def _hash_secret(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _extract_source_ip(event: Dict[str, Any]) -> str:
+    return str((event.get("requestContext") or {}).get("http", {}).get("sourceIp") or "").strip()
+
+
+def _extract_rate_key(event: Dict[str, Any], user_id: Optional[str]) -> str:
+    """Return authenticated userId or a hashed per-IP key so anonymous callers do not share one bucket."""
+    if user_id and str(user_id).strip():
+        return str(user_id).strip()
+    ip = _extract_source_ip(event)
+    if ip:
+        return f"ip-{_hash_secret(ip)[:16]}"
+    return "anonymous"
+
+
+def _extract_trip_token(event: Dict[str, Any]) -> Optional[str]:
+    headers = event.get("headers") or {}
+    if not isinstance(headers, dict):
+        return None
+    for k, v in headers.items():
+        if str(k).lower() == "x-trip-token" and isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
 def _is_owner(trip_item: Dict[str, Any], user_id: Optional[str]) -> bool:
     """Return True if caller is allowed to access `trip_item` (fail-closed when auth required)."""
     if not _auth_required():
         return True
     owner = str(trip_item.get("userId") or "").strip()
     return bool(user_id and owner and owner == user_id)
+
+
+def _can_mutate_trip(trip_item: Dict[str, Any], user_id: Optional[str], trip_token: Optional[str] = None) -> bool:
+    """Authorize PATCH/DELETE/tick: Cognito owner when auth required, or per-trip capability token when anonymous."""
+    if _auth_required():
+        return _is_owner(trip_item, user_id)
+    if user_id and str(trip_item.get("userId") or "").strip() == str(user_id).strip():
+        return True
+    stored_hash = str(trip_item.get("manageTokenHash") or "").strip()
+    if not stored_hash:
+        if os.environ.get("REQUIRE_TRIP_TOKEN", "false").strip().lower() == "true":
+            return False
+        log_event(
+            severity="WARN",
+            service="fogmode-tripapi",
+            operation="trip_mutation_auth",
+            outcome="legacy_allowed",
+            fields={"tripId": str(trip_item.get("tripId") or ""), "reason": "legacy_trip_mutation_without_token"},
+        )
+        return True  # Legacy trip created before capability tokens (expires via DynamoDB TTL <= 48h)
+    if not trip_token or not isinstance(trip_token, str):
+        return False
+    return hmac.compare_digest(_hash_secret(trip_token.strip()), stored_hash)
 
 
 def _rate_limit_key(user_id: Optional[str], epoch_min: int, namespace: str = "railradar") -> str:
@@ -399,7 +465,11 @@ def _create_trip(
     user_id: Optional[str] = None,
     claim_email: Optional[str] = None,
     access_token: Optional[str] = None,
+    rate_key: Optional[str] = None,
 ) -> Dict[str, Any]:
+    rl_key = rate_key or user_id
+    if not user_id and not _check_rate_limit("trip_create", rl_key, _env_int("MAX_TRIP_CREATE_PER_MIN", MAX_TRIP_CREATE_PER_MIN)):
+        return _resp(429, {"error": "Too many journey creation requests. Please wait a minute."})
     stations = load_stations()
     trip_id = uuid.uuid4().hex
 
@@ -502,7 +572,7 @@ def _create_trip(
             existing_user_trips = _query_user_trips(user_id)
             if sum(1 for row in existing_user_trips if row.get("status") == "ACTIVE") >= _max_active_trips_per_user():
                 return _resp(429, {"error": "Active trip limit reached. End an existing trip before creating a new one."})
-        if not _check_railradar_rate_limit(user_id):
+        if not _check_railradar_rate_limit(rl_key):
             return _resp(429, {"error": "Too many live train requests. Please wait a minute."})
         from common.railradar import fetch_train_schedule
 
@@ -682,6 +752,12 @@ def _create_trip(
                 return _resp(403, {"error": "Unable to verify your authenticated account email for alert subscription."})
         if verified_email and email.lower() != verified_email:
             return _resp(403, {"error": "Alert email must match your authenticated account email."})
+    if email and not user_id:
+        if not _check_rate_limit("sns_sub", rl_key, _env_int("MAX_SNS_SUB_PER_MIN", MAX_SNS_SUB_PER_MIN)):
+            return _resp(429, {"error": "Too many email alert subscription requests. Please wait a minute."})
+        email_key = f"em-{_hash_secret(email.lower())[:16]}"
+        if not _check_rate_limit("sns_email", email_key, _env_int("MAX_SNS_EMAIL_PER_MIN", MAX_SNS_EMAIL_PER_MIN)):
+            return _resp(429, {"error": "Too many alert subscription requests for this email address. Please wait a minute."})
     if _auth_required() and user_id:
         existing_user_trips = _query_user_trips(user_id)
         active_count = sum(1 for row in existing_user_trips if row.get("status") == "ACTIVE")
@@ -898,11 +974,37 @@ def _create_trip(
     expires_utc = max(now_utc + timedelta(days=1), end_utc + timedelta(hours=12))
     item["expiresAt"] = int(expires_utc.timestamp())
 
+    manage_token: Optional[str] = None
+    if not user_id and not _auth_required():
+        manage_token = secrets.token_urlsafe(24)
+        item["manageTokenHash"] = _hash_secret(manage_token)
+
     try:
         TRIPS.put_item(Item=_dec(item), ConditionExpression="attribute_not_exists(tripId)")
     except ClientError as exc:
         emit_dynamodb_error("TripsTable", "create_trip_put", exc, service="fogmode-tripapi")
         raise
+
+    if user_id:
+        _record_search_history(
+            user_id,
+            claim_email or email,
+            {
+                "kind": "journey",
+                "mode": "sim" if provider == "sim" else "live",
+                "leg1Train": leg1_train,
+                "leg1Name": leg1_item.get("trainName", ""),
+                "boardingStn": leg1_item.get("boardingStn", ""),
+                "transferStn": transfer_stn,
+                "leg2Train": leg2_train,
+                "leg2Name": leg2_item.get("trainName", ""),
+                "destStn": dest_stn,
+                "schedArr": eff_sched_arr,
+                "schedDep": eff_sched_dep,
+                "scenario": scenario if provider == "sim" else "",
+                "tripId": trip_id,
+            },
+        )
 
     # Create per-trip EventBridge Scheduler heartbeat (auto-deletes on completion)
     if provider == "sim":
@@ -959,6 +1061,14 @@ def _create_trip(
         sub_status = _ensure_email_subscription(email, trip_id)
         if sub_status == "error":
             emit_metrics({"SnsSubscriptionFailure": 1}, dimensions={"Service": "fogmode-tripapi"})
+        try:
+            TRIPS.update_item(
+                Key={"tripId": trip_id},
+                UpdateExpression="SET subscriptionStatus = :st",
+                ExpressionAttributeValues={":st": sub_status},
+            )
+        except Exception:
+            pass
 
     # Run initial evaluation immediately so the UI gets its first risk number right away
     first_eval = _invoke_evaluator(trip_id, trigger="creation")
@@ -970,12 +1080,33 @@ def _create_trip(
         outcome="success",
         fields={"tripId": trip_id, "provider": provider, "transferCount": len(transfers_list)},
     )
-    return _resp(201, {"tripId": trip_id, "subscriptionStatus": sub_status, "initial": first_eval})
+    resp_body: Dict[str, Any] = {"tripId": trip_id, "subscriptionStatus": sub_status, "initial": first_eval}
+    if manage_token is not None:
+        resp_body["manageToken"] = manage_token
+    return _resp(201, resp_body)
+
+
+def _is_trip_active_in_db(tid: str) -> bool:
+    """Check whether a tripId currently exists and is ACTIVE in TripsTable (fail-open on DB errors)."""
+    try:
+        item = TRIPS.get_item(Key={"tripId": tid}).get("Item")
+    except Exception:
+        return True
+    if not item:
+        return False
+    return str(item.get("status", "")).upper() == "ACTIVE"
 
 
 def _ensure_email_subscription(email: str, trip_id: str) -> str:
     """Subscribe email or append trip_id to an existing confirmed email subscription's FilterPolicy."""
-    return ensure_email_subscription(sns, ALERT_TOPIC_ARN, email, trip_id, _max_sns_trips_per_email())
+    return ensure_email_subscription(
+        sns,
+        ALERT_TOPIC_ARN,
+        email,
+        trip_id,
+        _max_sns_trips_per_email(),
+        is_active_fn=_is_trip_active_in_db,
+    )
 
 
 def _invoke_evaluator(trip_id: str, trigger: str = "scheduled") -> Dict[str, Any]:
@@ -1020,6 +1151,9 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
     cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(float(mu), float(sd))
     uncertain = str(t.get("uncertaintyLevel", "")) in ("HIGH", "INSUFFICIENT_DATA")
     prov_name = str(t.get("provider", "sim")).strip().lower()
+    base_date_str = str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None
+    if prov_name != "sim":
+        cautious_arr = clamp_eta_to_now_ist(cautious_arr, base_date_str)
     if prov_name == "railradar" and dest:
         from common.railradar import get_cached_live_train, is_trains_between_cached, recommend_trains_between
 
@@ -1038,6 +1172,7 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
                 base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
                 feeder_eta_uncertain=uncertain,
                 allow_demo_fallback=False,
+                suppress_next_day_if_same_day=True,
             )
             fallback.warnings = list(fallback.warnings) + [
                 "Live backup-train lookup was temporarily rate-limited; static demo trains are not shown for live journeys."
@@ -1054,6 +1189,7 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
             base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
             status_lookup=_cached_backup_status,
             feeder_eta_uncertain=uncertain,
+            suppress_next_day_if_same_day=True,
         )
         if live_res.options:
             return live_res
@@ -1067,6 +1203,7 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
             base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
             feeder_eta_uncertain=uncertain,
             allow_demo_fallback=False,
+            suppress_next_day_if_same_day=True,
         )
         if fallback.options:
             return fallback
@@ -1081,6 +1218,7 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
         base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
         feeder_eta_uncertain=uncertain,
         allow_demo_fallback=(prov_name == "sim"),
+        suppress_next_day_if_same_day=True,
     )
 
 
@@ -1126,17 +1264,207 @@ def _fetch_latest_snapshots(trip_id: str) -> list:
 def _list_trips(user_id: Optional[str]) -> Dict[str, Any]:
     if not user_id:
         return _resp(200, {"trips": []})
-    items = _query_user_trips(user_id)
+    items = [{k: v for k, v in row.items() if k != "manageTokenHash"} for row in _query_user_trips(user_id)]
     items.sort(key=lambda r: float(r.get("originEpoch") or 0), reverse=True)
     return _resp(200, {"trips": items})
 
 
-def _get_trip(trip_id: str, user_id: Optional[str] = None, transfer_index: Optional[int] = None) -> Dict[str, Any]:
-    t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
-    if not t:
+def _upsert_user_profile(
+    user_id: Optional[str],
+    email: Optional[str] = None,
+    display_name: Optional[str] = None,
+    default_pace: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create or update a persistent user record in UsersTable and return it."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    fallback_name = (email or "").split("@")[0] if email else "Passenger"
+    if not USERS or not user_id:
+        return {
+            "userId": user_id or "",
+            "email": email or "",
+            "displayName": display_name or fallback_name,
+            "defaultPace": default_pace or "normal",
+            "createdAt": now_iso,
+            "lastLoginAt": now_iso,
+            "searchHistory": [],
+        }
+    try:
+        existing = USERS.get_item(Key={"userId": user_id}).get("Item")
+        if not existing:
+            item = {
+                "userId": user_id,
+                "email": (email or "").strip(),
+                "displayName": (display_name or fallback_name).strip()[:80],
+                "defaultPace": default_pace if default_pace in PROFILE_MULTIPLIERS else "normal",
+                "createdAt": now_iso,
+                "lastLoginAt": now_iso,
+                "searchHistory": [],
+            }
+            USERS.put_item(Item=_dec(item))
+            return item
+
+        updates: Dict[str, Any] = {"lastLoginAt": now_iso}
+        if email and not existing.get("email"):
+            updates["email"] = email.strip()
+        if display_name is not None:
+            cleaned = str(display_name).strip()[:80]
+            if cleaned:
+                updates["displayName"] = cleaned
+        if default_pace is not None and default_pace in PROFILE_MULTIPLIERS:
+            updates["defaultPace"] = default_pace
+
+        USERS.update_item(
+            Key={"userId": user_id},
+            UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in updates),
+            ExpressionAttributeNames={f"#{k}": k for k in updates},
+            ExpressionAttributeValues=_dec({f":{k}": v for k, v in updates.items()}),
+        )
+        return {**existing, **updates}
+    except Exception:
+        return {
+            "userId": user_id,
+            "email": email or "",
+            "displayName": display_name or fallback_name,
+            "defaultPace": default_pace or "normal",
+            "createdAt": now_iso,
+            "lastLoginAt": now_iso,
+            "searchHistory": [],
+        }
+
+
+def _record_search_history(user_id: Optional[str], email: Optional[str], entry: Dict[str, Any]) -> None:
+    """Append a deduplicated search/journey entry (max 30) to UsersTable.searchHistory."""
+    if not USERS or not user_id:
+        return
+    try:
+        prof = _upsert_user_profile(user_id, email=email)
+        hist = list(prof.get("searchHistory") or [])
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_entry = {
+            "id": uuid.uuid4().hex[:10],
+            "searchedAt": now_iso,
+            **{k: v for k, v in entry.items() if v is not None and v != ""},
+        }
+        sig = (
+            clean_entry.get("kind"),
+            clean_entry.get("leg1Train"),
+            clean_entry.get("transferStn"),
+            clean_entry.get("leg2Train"),
+            clean_entry.get("destStn"),
+            clean_entry.get("scenario"),
+        )
+        deduped = [
+            h
+            for h in hist
+            if (
+                h.get("kind"),
+                h.get("leg1Train"),
+                h.get("transferStn"),
+                h.get("leg2Train"),
+                h.get("destStn"),
+                h.get("scenario"),
+            )
+            != sig
+        ]
+        new_hist = ([clean_entry] + deduped)[:30]
+        USERS.update_item(
+            Key={"userId": user_id},
+            UpdateExpression="SET #h = :h, #u = :u",
+            ExpressionAttributeNames={"#h": "searchHistory", "#u": "lastLoginAt"},
+            ExpressionAttributeValues=_dec({":h": new_hist, ":u": now_iso}),
+        )
+    except Exception:
+        pass
+
+
+def _get_me(user_id: Optional[str], claim_email: Optional[str]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(401, {"error": "Unauthorized"})
+    prof = _upsert_user_profile(user_id, email=claim_email)
+    trips = _query_user_trips(user_id)
+    trips.sort(key=lambda r: float(r.get("originEpoch") or 0), reverse=True)
+    return _resp(
+        200,
+        {
+            "profile": {
+                "userId": prof.get("userId"),
+                "email": prof.get("email") or claim_email or "",
+                "displayName": prof.get("displayName") or "",
+                "defaultPace": prof.get("defaultPace") or "normal",
+                "createdAt": prof.get("createdAt"),
+                "lastLoginAt": prof.get("lastLoginAt"),
+            },
+            "searchHistory": list(prof.get("searchHistory") or []),
+            "trips": trips,
+        },
+    )
+
+
+def _patch_me(user_id: Optional[str], claim_email: Optional[str], body: Dict[str, Any]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(401, {"error": "Unauthorized"})
+    display_name = body.get("displayName")
+    default_pace = body.get("defaultPace")
+    if default_pace is not None and str(default_pace).strip().lower() not in PROFILE_MULTIPLIERS:
+        return _resp(400, {"error": f"defaultPace must be one of: {', '.join(sorted(PROFILE_MULTIPLIERS))}."})
+    prof = _upsert_user_profile(
+        user_id,
+        email=claim_email,
+        display_name=str(display_name) if display_name is not None else None,
+        default_pace=str(default_pace).strip().lower() if default_pace is not None else None,
+    )
+    return _resp(200, {"profile": prof})
+
+
+def _post_me_history(user_id: Optional[str], claim_email: Optional[str], body: Dict[str, Any]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(401, {"error": "Unauthorized"})
+    entry = {
+        "kind": str(body.get("kind") or "journey")[:24],
+        "mode": str(body.get("mode") or "live")[:16],
+        "leg1Train": str(body.get("leg1Train") or "")[:16],
+        "leg1Name": str(body.get("leg1Name") or "")[:80],
+        "boardingStn": str(body.get("boardingStn") or "").upper()[:10],
+        "transferStn": str(body.get("transferStn") or "").upper()[:10],
+        "leg2Train": str(body.get("leg2Train") or "")[:16],
+        "leg2Name": str(body.get("leg2Name") or "")[:80],
+        "destStn": str(body.get("destStn") or "").upper()[:10],
+        "scenario": str(body.get("scenario") or "")[:40],
+        "tripId": str(body.get("tripId") or "")[:40],
+    }
+    _record_search_history(user_id, claim_email, entry)
+    return _get_me(user_id, claim_email)
+
+
+def _delete_me_history(user_id: Optional[str]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(401, {"error": "Unauthorized"})
+    if USERS:
+        try:
+            USERS.update_item(
+                Key={"userId": user_id},
+                UpdateExpression="SET #h = :empty",
+                ExpressionAttributeNames={"#h": "searchHistory"},
+                ExpressionAttributeValues={":empty": []},
+            )
+        except Exception:
+            pass
+    return _resp(200, {"cleared": True, "searchHistory": []})
+
+
+def _get_trip(
+    trip_id: str,
+    user_id: Optional[str] = None,
+    transfer_index: Optional[int] = None,
+    rate_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    raw_t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
+    if not raw_t:
         return _resp(404, {"error": "Trip not found"})
-    if not _is_owner(t, user_id):
+    if not _is_owner(raw_t, user_id):
         return _resp(403, {"error": "Forbidden"})
+    t = {k: v for k, v in raw_t.items() if k != "manageTokenHash"}
+    rl_key = rate_key or user_id
 
     snaps = _fetch_latest_snapshots(trip_id)
     alerts = [s for s in snaps if s.get("alert")]
@@ -1159,7 +1487,7 @@ def _get_trip(trip_id: str, user_id: Optional[str] = None, transfer_index: Optio
                 "uncertaintyLevel": tr.get("uncertaintyLevel", t.get("uncertaintyLevel")),
                 "leg1DataStatus": tr.get("leg1DataStatus", t.get("leg1DataStatus")),
             }
-            transfer_recs.append(_lookup_recommendations(view, user_id=user_id).to_dict())
+            transfer_recs.append(_lookup_recommendations(view, user_id=rl_key).to_dict())
         if transfer_index is not None and 0 <= transfer_index < len(transfers):
             sel_idx = transfer_index
         else:
@@ -1184,7 +1512,7 @@ def _get_trip(trip_id: str, user_id: Optional[str] = None, transfer_index: Optio
             },
         )
 
-    rec = _lookup_recommendations(t, user_id=user_id)
+    rec = _lookup_recommendations(t, user_id=rl_key)
     return _resp(
         200,
         {
@@ -1197,32 +1525,53 @@ def _get_trip(trip_id: str, user_id: Optional[str] = None, transfer_index: Optio
     )
 
 
-def _explain_trip_route(trip_id: str, body: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
+def _explain_trip_route(
+    trip_id: str,
+    body: Dict[str, Any],
+    user_id: Optional[str] = None,
+    rate_key: Optional[str] = None,
+) -> Dict[str, Any]:
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t:
         return _resp(404, {"error": "Trip not found"})
     if not _is_owner(t, user_id):
         return _resp(403, {"error": "Forbidden"})
-    rec = _lookup_recommendations(t, user_id=user_id)
+    rl_key = rate_key or user_id
+    rec = _lookup_recommendations(t, user_id=rl_key)
     question = str(body.get("question") or "")[:500]
     return _resp(200, explain_trip(_clean(t), rec.options, question=question, recommendations=rec.to_dict()))
 
 
-def _tick_trip_route(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def _tick_trip_route(
+    trip_id: str,
+    user_id: Optional[str] = None,
+    trip_token: Optional[str] = None,
+    rate_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not user_id and not _check_rate_limit("trip_mutate", rate_key or user_id, _env_int("MAX_TRIP_MUTATE_PER_MIN", MAX_TRIP_MUTATE_PER_MIN)):
+        return _resp(429, {"error": "Too many trip update requests. Please wait a minute."})
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t:
         return _resp(404, {"error": "Trip not found"})
-    if not _is_owner(t, user_id):
+    if not _can_mutate_trip(t, user_id, trip_token):
         return _resp(403, {"error": "Forbidden"})
     res = _invoke_evaluator(trip_id, trigger="manual")
     return _resp(200, res)
 
 
-def _patch_trip(trip_id: str, body: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
+def _patch_trip(
+    trip_id: str,
+    body: Dict[str, Any],
+    user_id: Optional[str] = None,
+    trip_token: Optional[str] = None,
+    rate_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not user_id and not _check_rate_limit("trip_mutate", rate_key or user_id, _env_int("MAX_TRIP_MUTATE_PER_MIN", MAX_TRIP_MUTATE_PER_MIN)):
+        return _resp(429, {"error": "Too many trip update requests. Please wait a minute."})
     existing = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not existing:
         return _resp(404, {"error": "Trip not found"})
-    if not _is_owner(existing, user_id):
+    if not _can_mutate_trip(existing, user_id, trip_token):
         return _resp(403, {"error": "Forbidden"})
     allowed: Dict[str, Any] = {}
     if "fog" in body:
@@ -1263,11 +1612,18 @@ def _patch_trip(trip_id: str, body: Dict[str, Any], user_id: Optional[str] = Non
     return _resp(200, {"tripId": trip_id, "updated": allowed})
 
 
-def _delete_trip(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def _delete_trip(
+    trip_id: str,
+    user_id: Optional[str] = None,
+    trip_token: Optional[str] = None,
+    rate_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not user_id and not _check_rate_limit("trip_mutate", rate_key or user_id, _env_int("MAX_TRIP_MUTATE_PER_MIN", MAX_TRIP_MUTATE_PER_MIN)):
+        return _resp(429, {"error": "Too many trip update requests. Please wait a minute."})
     existing = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not existing:
         return _resp(404, {"error": "Trip not found"})
-    if not _is_owner(existing, user_id):
+    if not _can_mutate_trip(existing, user_id, trip_token):
         return _resp(403, {"error": "Forbidden"})
     cond = "attribute_exists(tripId)"
     attr_names = {"#s": "status"}
@@ -1333,7 +1689,7 @@ def _resolve_station_coords_from_trip(trip: Dict[str, Any], stn: str) -> Tuple[O
     return None, None, None
 
 
-def _hotels_route(event: Dict[str, Any], user_id: Optional[str]) -> Dict[str, Any]:
+def _hotels_route(event: Dict[str, Any], user_id: Optional[str], rate_key: Optional[str] = None) -> Dict[str, Any]:
     from common.hotels import DEFAULT_LIMIT, DEFAULT_RADIUS_M, find_nearby_hotels
 
     path_params = event.get("pathParameters") or {}
@@ -1379,7 +1735,7 @@ def _hotels_route(event: Dict[str, Any], user_id: Optional[str]) -> Dict[str, An
     if lat is None or lon is None:
         return _resp(200, find_nearby_hotels(stn, None, None, station_name=stn_name, radius_m=radius, limit=limit))
 
-    if not _check_overpass_rate_limit(user_id):
+    if not _check_overpass_rate_limit(rate_key or user_id):
         return _resp(429, {"error": "Too many nearby hotel lookup requests. Please wait a minute."})
 
     return _resp(200, find_nearby_hotels(stn, lat, lon, station_name=stn_name, radius_m=radius, limit=limit))
@@ -1412,6 +1768,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         user_id, claim_email = _get_auth_user(event)
         if _auth_required() and not user_id:
             return _resp(401, {"error": "Unauthorized: valid authentication token required."})
+        rate_key = _extract_rate_key(event, user_id)
+        trip_token = _extract_trip_token(event)
 
         raw_body = event.get("body")
         if raw_body:
@@ -1432,14 +1790,14 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 return _resp(400, {"error": "Valid station code is required (2-10 alphanumeric characters)."})
             return _resp(200, get_corridor_fog(stn, enable_live=True))
         if method == "GET" and path.startswith("/hotels/"):
-            return _hotels_route(event, user_id=user_id)
+            return _hotels_route(event, user_id=user_id, rate_key=rate_key)
         if method == "GET" and path.startswith("/railradar/train/"):
             from common.railradar import fetch_live_train, fetch_train_schedule
 
             tno = str(path_params.get("number", "")).strip()
             if not tno or not _TRAIN_NO_RE.fullmatch(tno):
                 return _resp(400, {"error": "Valid train number is required (3-10 alphanumeric characters)."})
-            if not _check_railradar_rate_limit(user_id):
+            if not _check_railradar_rate_limit(rate_key):
                 return _resp(429, {"error": "Too many train lookup requests. Please wait a minute."})
             sched = fetch_train_schedule(tno)
             if not sched:
@@ -1461,11 +1819,38 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                             "lastUpdatedAt": live.get("last_updated_at"),
                         },
                     }
+            if user_id:
+                _record_search_history(
+                    user_id,
+                    claim_email,
+                    {
+                        "kind": "train_lookup",
+                        "mode": "live",
+                        "leg1Train": str(sched.get("number") or tno),
+                        "leg1Name": str(sched.get("name") or ""),
+                        "boardingStn": str(sched.get("source") or ""),
+                        "destStn": str(sched.get("destination") or ""),
+                    },
+                )
             return _resp(200, sched)
+        if method == "GET" and path == "/me":
+            return _get_me(user_id, claim_email)
+        if method == "PATCH" and path == "/me":
+            return _patch_me(user_id, claim_email, body)
+        if method == "POST" and path == "/me/history":
+            return _post_me_history(user_id, claim_email, body)
+        if method == "DELETE" and path == "/me/history":
+            return _delete_me_history(user_id)
         if method == "GET" and path == "/trips":
             return _list_trips(user_id)
         if method == "POST" and path == "/trips":
-            return _create_trip(body, user_id=user_id, claim_email=claim_email, access_token=_extract_bearer_token(event))
+            return _create_trip(
+                body,
+                user_id=user_id,
+                claim_email=claim_email,
+                access_token=_extract_bearer_token(event),
+                rate_key=rate_key,
+            )
         if "id" in path_params and str(path_params["id"]).startswith(RATE_LIMIT_PREFIX):
             return _resp(404, {"error": "Trip not found"})
         if method == "GET" and "id" in path_params and not path.endswith("/tick"):
@@ -1476,15 +1861,15 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                     ti = int(str(qs["transferIndex"]).strip())
                 except ValueError:
                     return _resp(400, {"error": "transferIndex must be an integer."})
-            return _get_trip(path_params["id"], user_id=user_id, transfer_index=ti)
+            return _get_trip(path_params["id"], user_id=user_id, transfer_index=ti, rate_key=rate_key)
         if method == "PATCH" and "id" in path_params:
-            return _patch_trip(path_params["id"], body, user_id=user_id)
+            return _patch_trip(path_params["id"], body, user_id=user_id, trip_token=trip_token, rate_key=rate_key)
         if method == "DELETE" and "id" in path_params:
-            return _delete_trip(path_params["id"], user_id=user_id)
+            return _delete_trip(path_params["id"], user_id=user_id, trip_token=trip_token, rate_key=rate_key)
         if method == "POST" and "id" in path_params and path.endswith("/tick"):
-            return _tick_trip_route(path_params["id"], user_id=user_id)
+            return _tick_trip_route(path_params["id"], user_id=user_id, trip_token=trip_token, rate_key=rate_key)
         if method == "POST" and "id" in path_params and path.endswith("/explain"):
-            return _explain_trip_route(path_params["id"], body, user_id=user_id)
+            return _explain_trip_route(path_params["id"], body, user_id=user_id, rate_key=rate_key)
         return _resp(404, {"error": f"Unknown route {method} {path}"})
     except Exception as exc:
         dur_ms = (time.monotonic() - start_mono) * 1000.0

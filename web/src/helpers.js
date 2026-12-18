@@ -416,3 +416,79 @@ export function isDemoOption(opt) {
   if (String(opt.kind || "").toLowerCase().includes("demo")) return true;
   return false;
 }
+
+/**
+ * Determine whether waiting rooms / nearby hotels at the interchange should be
+ * proactively recommended for either:
+ *   Case 1 (MISSED_OR_AT_RISK): missed connection, disrupted, or high risk of missing Train 2.
+ *   Case 2 (LONG_WAIT): Train 1 arrives early / on time while Train 2 is very late (long wait).
+ */
+export function evaluateStayNeed(trip) {
+  if (!trip) {
+    return { recommended: false, reason: null, waitMin: null, title: "", message: "", tone: "neutral" };
+  }
+  const stn = trip.transferStn || "Interchange";
+  const state = String(trip.state || "").toUpperCase();
+  if (trip.mu == null && state === "UNKNOWN") {
+    return {
+      recommended: false,
+      reason: null,
+      waitMin: null,
+      tone: "neutral",
+      title: `Waiting Rooms & Nearby Hotels (${stn})`,
+      message: "Waiting-room and hotel suggestions will update once live train delay data is available."
+    };
+  }
+  const gap = Number(trip.gapMin ?? 0);
+  const mct = Number(trip.mctMin ?? 20);
+  const mu1 = Number.isFinite(Number(trip.mu)) ? Number(trip.mu) : 0;
+  const mu2 = trip.muConn != null && Number.isFinite(Number(trip.muConn)) ? Number(trip.muConn) : 0;
+  const effectiveWaitMin = Math.round(gap + mu2 - mu1);
+  const effectiveMarginMin = effectiveWaitMin - mct;
+
+  if (
+    state === "CRITICAL" ||
+    state === "AT_RISK" ||
+    state === "DISRUPTED" ||
+    trip.disrupted ||
+    effectiveMarginMin < 0
+  ) {
+    return {
+      recommended: true,
+      reason: "MISSED_OR_AT_RISK",
+      waitMin: effectiveWaitMin,
+      tone: "danger",
+      title: `Missed / High-Risk Connection — Waiting Rooms & Hotels (${stn})`,
+      message:
+        effectiveMarginMin < 0
+          ? `Train ${trip.leg1?.train || "1"} is projected to arrive after Train ${trip.leg2?.train || "2"} departs. Book an IRCTC Retiring Room or nearby hotel at ${stn} while waiting for a backup train.`
+          : `Connection risk at ${stn} is ${state.replace("_", " ").toLowerCase()}. Keep IRCTC Retiring Rooms & nearby hotels ready in case you miss Train ${trip.leg2?.train || "2"}.`
+    };
+  }
+
+  if (effectiveWaitMin >= 90 || (mu2 >= 60 && effectiveWaitMin >= 75)) {
+    const hrs = Math.floor(effectiveWaitMin / 60);
+    const mins = effectiveWaitMin % 60;
+    const waitText = hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+    return {
+      recommended: true,
+      reason: "LONG_WAIT",
+      waitMin: effectiveWaitMin,
+      tone: "warn",
+      title: `Long Wait (~${waitText}) — Book Waiting Room or Hotel (${stn})`,
+      message:
+        mu2 >= 30
+          ? `Train ${trip.leg1?.train || "1"} reaches ${stn} early while Train ${trip.leg2?.train || "2"} is ~+${Math.round(mu2)}m late. You have ~${waitText} to wait — ideal for an IRCTC Retiring Room or hourly hotel.`
+          : `You have a ~${waitText} layover at ${stn} before Train ${trip.leg2?.train || "2"} departs. Book an IRCTC Retiring Room or hourly hotel to rest comfortably.`
+    };
+  }
+
+  return {
+    recommended: false,
+    reason: null,
+    waitMin: effectiveWaitMin,
+    tone: "neutral",
+    title: `Waiting Rooms & Nearby Hotels (${stn})`,
+    message: "Available if you miss Train 2 or have a long wait at the interchange."
+  };
+}

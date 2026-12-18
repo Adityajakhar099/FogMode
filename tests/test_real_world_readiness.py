@@ -536,3 +536,220 @@ def test_railradar_get_cached_live_train_zero_quota_and_stale_min():
     assert rep["status"] == "RUNNING"
     assert rep["delay_min"] == 12.0
     assert rep["stale_min"] == pytest.approx(10.0, abs=0.2)
+
+
+def test_direct_access_manage_token_and_per_ip_and_sns_rate_limits(wired_app, monkeypatch):  # noqa: F401
+    api, _, trips, _, _, _, _ = wired_app
+    monkeypatch.setenv("AUTH_REQUIRED", "false")
+    monkeypatch.setenv("MAX_SNS_SUB_PER_MIN", "2")
+    monkeypatch.setenv("MAX_SNS_EMAIL_PER_MIN", "1")
+    monkeypatch.setenv("MAX_TRIP_CREATE_PER_MIN", "5")
+    monkeypatch.setattr(api, "_ensure_email_subscription", lambda email, tid: "pending")
+
+    def _anon_event(method, path, body=None, ip="203.0.113.10", headers=None, path_params=None):
+        ev = {
+            "rawPath": path,
+            "requestContext": {"http": {"method": method, "sourceIp": ip}},
+            "headers": headers or {},
+            "pathParameters": path_params or {},
+        }
+        if body is not None:
+            ev["body"] = json.dumps(body)
+        return ev
+
+    base_payload = {
+        "leg1": {"train": "12424", "date": "2026-12-18", "schedArr": "14:00"},
+        "leg2": {"train": "12418", "schedDep": "14:45"},
+        "transferStn": "CNB",
+        "destStn": "PRYJ",
+        "provider": "sim",
+        "scenario": "A",
+        "useLiveWeather": False,
+    }
+    r_create = api.handler(_anon_event("POST", "/trips", base_payload), None)
+    assert r_create["statusCode"] == 201
+    created = json.loads(r_create["body"])
+    tid = created["tripId"]
+    tok = created.get("manageToken")
+    assert tok and len(tok) >= 20
+    assert "manageTokenHash" in trips.items[tid]
+
+    # GET strips manageTokenHash
+    r_get = api.handler(_anon_event("GET", f"/trips/{tid}", path_params={"id": tid}), None)
+    assert r_get["statusCode"] == 200
+    assert "manageTokenHash" not in json.loads(r_get["body"])["trip"]
+
+    # PATCH / DELETE without token or wrong token -> 403
+    assert api.handler(_anon_event("PATCH", f"/trips/{tid}", {"fog": "clear"}, path_params={"id": tid}), None)["statusCode"] == 403
+    assert api.handler(_anon_event("PATCH", f"/trips/{tid}", {"fog": "clear"}, headers={"X-Trip-Token": "wrong"}, path_params={"id": tid}), None)["statusCode"] == 403
+    assert api.handler(_anon_event("DELETE", f"/trips/{tid}", path_params={"id": tid}), None)["statusCode"] == 403
+
+    # Valid token succeeds
+    assert api.handler(_anon_event("PATCH", f"/trips/{tid}", {"fog": "clear"}, headers={"X-Trip-Token": tok}, path_params={"id": tid}), None)["statusCode"] == 200
+    assert api.handler(_anon_event("DELETE", f"/trips/{tid}", headers={"X-Trip-Token": tok}, path_params={"id": tid}), None)["statusCode"] == 200
+
+    # SNS per-target-email rate limit blocks repeat subscription from a DIFFERENT IP
+    assert api.handler(_anon_event("POST", "/trips", {**base_payload, "email": "victim@example.com"}, ip="198.51.100.1"), None)["statusCode"] == 201
+    r_email_lim = api.handler(_anon_event("POST", "/trips", {**base_payload, "email": "victim@example.com"}, ip="198.51.100.2"), None)
+    assert r_email_lim["statusCode"] == 429
+
+    # SNS per-IP rate limit blocks spamming multiple addresses from same IP
+    assert api.handler(_anon_event("POST", "/trips", {**base_payload, "email": "a@example.com"}, ip="198.51.100.1"), None)["statusCode"] == 201
+    r_ip_lim = api.handler(_anon_event("POST", "/trips", {**base_payload, "email": "b@example.com"}, ip="198.51.100.1"), None)
+    assert r_ip_lim["statusCode"] == 429
+
+
+def test_hotels_merged_preserves_failover_metadata_and_curated_waiting_rooms():
+    from common import hotels
+
+    hotels._CACHE.clear()
+    err_503 = urllib.error.HTTPError("https://overpass-api.de/api/interpreter", 503, "Busy", {}, io.BytesIO(b""))
+    with patch("urllib.request.urlopen", side_effect=err_503):
+        res = hotels.find_nearby_hotels("CNB", 26.45, 80.35, station_name="Kanpur Central")
+    assert res["status"] == "UNAVAILABLE"
+    assert res["hotels"] == []
+    assert res["endpointsTried"] == 3
+    assert res["failureReason"] == "upstream_error"
+    assert len(res["waitingRooms"]) >= 1
+    assert res["waitingRooms"][0]["isCurated"] is True
+    assert res["waitingRooms"][0]["availabilityVerified"] is False
+    assert len(res["bookingLinks"]) == 4
+
+
+def test_sns_subject_sanitization_and_pending_confirmation_reconciliation():
+    from common.messages import sanitize_sns_subject
+    from common.sns_filters import ensure_email_subscription
+
+    raw = "Fog Mode: Platform change — Train 12424 (PF 1 → PF 4)\nExtra " + ("X" * 120)
+    clean = sanitize_sns_subject(raw)
+    assert len(clean) <= 99
+    assert all(32 <= ord(c) <= 126 for c in clean)
+    assert "PF 1 -> PF 4" in clean
+    assert "\n" not in clean
+
+    # allow_subscribe=False attaches trip to confirmed sub without calling subscribe()
+    sns_mock = MagicMock()
+    pag = MagicMock()
+    arn = "arn:aws:sns:ap-south-1:123456789012:AlertTopic:sub-1"
+    pag.paginate.return_value = [{"Subscriptions": [{"Protocol": "email", "Endpoint": "alice@example.com", "SubscriptionArn": arn}]}]
+    sns_mock.get_paginator.return_value = pag
+    sns_mock.get_subscription_attributes.return_value = {"Attributes": {"FilterPolicy": json.dumps({"tripId": ["tripA"]})}}
+
+    st = ensure_email_subscription(sns_mock, "arn:topic", "alice@example.com", "tripB", max_trips=5, allow_subscribe=False)
+    assert st == "active"
+    sns_mock.subscribe.assert_not_called()
+    sns_mock.set_subscription_attributes.assert_called_once()
+    sent_policy = json.loads(sns_mock.set_subscription_attributes.call_args.kwargs["AttributeValue"])
+    assert set(sent_policy["tripId"]) == {"tripA", "tripB"}
+
+    # Missing subscription with allow_subscribe=False returns not_found without subscribing
+    pag.paginate.return_value = [{"Subscriptions": []}]
+    assert ensure_email_subscription(sns_mock, "arn:topic", "bob@example.com", "tripC", max_trips=5, allow_subscribe=False) == "not_found"
+    sns_mock.subscribe.assert_not_called()
+
+
+def test_recommend_operating_days_and_same_day_suppression():
+    from common.recommend import normalize_and_recommend_rows
+
+    # 2026-12-18 is a Friday (weekday=4); 2026-12-19 is Saturday (weekday=5)
+    rows = [
+        {"station": "CNB", "train": "30001", "name": "MonOnly Exp", "depMin": 960, "destination": "PRYJ", "runningDays": "1000000"},
+        {"station": "CNB", "train": "30002", "name": "Fri Exp", "depMin": 1000, "destination": "PRYJ", "runningDays": ["FRI"]},
+        {"station": "CNB", "train": "30003", "name": "SatMorning Exp", "depMin": 120, "destination": "PRYJ", "runningDays": "0000010"},
+    ]
+    res = normalize_and_recommend_rows(
+        raw_rows=rows,
+        station="CNB",
+        eta_min_of_day=900.0,
+        mct_min=20.0,
+        destination="PRYJ",
+        base_date="2026-12-18",
+        suppress_next_day_if_same_day=True,
+    )
+    assert [o["train"] for o in res.options] == ["30002"]
+    assert res.options[0]["station"] == "CNB"
+    assert res.options[0]["sameDay"] is True
+    assert "same-day" in res.options[0]["whyRecommended"]
+    assert res.excludedCounts.get("not_operating_on_date") == 1
+    assert res.excludedCounts.get("next_day_suppressed") == 1
+
+    # When no same-day train remains (ETA 1100), next-day Saturday train IS suggested
+    res_next = normalize_and_recommend_rows(
+        raw_rows=rows,
+        station="CNB",
+        eta_min_of_day=1100.0,
+        mct_min=20.0,
+        destination="PRYJ",
+        base_date="2026-12-18",
+        suppress_next_day_if_same_day=True,
+    )
+    assert [o["train"] for o in res_next.options] == ["30003"]
+    assert res_next.options[0]["sameDay"] is False
+    assert res_next.options[0]["departureDate"] == "2026-12-19"
+
+
+def test_legacy_trip_mutation_rollout_flag_and_boarding_feasibility(wired_app, monkeypatch, capsys):  # noqa: F401
+    from common.recommend import clamp_eta_to_now_ist, normalize_and_recommend_rows
+
+    api, _, trips, _, _, _, _ = wired_app
+    monkeypatch.setenv("AUTH_REQUIRED", "false")
+
+    # Seed a legacy trip without manageTokenHash
+    trips.items["legacy-1"] = {
+        "tripId": "legacy-1",
+        "status": "ACTIVE",
+        "provider": "sim",
+        "leg1": {"train": "12424", "date": "2026-12-18"},
+        "leg2": {"train": "12418"},
+        "transferStn": "CNB",
+        "destStn": "PRYJ",
+        "fog": "dense",
+    }
+    ev_patch = {
+        "rawPath": "/trips/legacy-1",
+        "requestContext": {"http": {"method": "PATCH", "sourceIp": "203.0.113.55"}},
+        "headers": {},
+        "pathParameters": {"id": "legacy-1"},
+        "body": json.dumps({"fog": "clear"}),
+    }
+    # Allowed by default (backward-compatible during TTL window) and emits WARN log
+    r_ok = api.handler(ev_patch, None)
+    assert r_ok["statusCode"] == 200
+    assert "legacy_trip_mutation_without_token" in capsys.readouterr().out
+
+    # When REQUIRE_TRIP_TOKEN=true (post-48h TTL rollout), legacy trip without token is rejected with 403
+    monkeypatch.setenv("REQUIRE_TRIP_TOKEN", "true")
+    assert api.handler(ev_patch, None)["statusCode"] == 403
+    monkeypatch.delenv("REQUIRE_TRIP_TOKEN", raising=False)
+
+    # clamp_eta_to_now_ist advances past ETA on active IST date & cross-midnight, leaves future/old untouched
+    now_ist_1500 = datetime(2026, 12, 18, 15, 0, tzinfo=IST).timestamp()
+    assert clamp_eta_to_now_ist(850.0, "2026-12-18", now_epoch=now_ist_1500) == 900.0  # 14:10 -> 15:00
+    assert clamp_eta_to_now_ist(960.0, "2026-12-18", now_epoch=now_ist_1500) == 960.0  # 16:00 unchanged
+    now_ist_next_0030 = datetime(2026, 12, 19, 0, 30, tzinfo=IST).timestamp()
+    assert clamp_eta_to_now_ist(1400.0, "2026-12-18", now_epoch=now_ist_next_0030) == 1470.0  # 23:20 -> 00:30 (+1d)
+    assert clamp_eta_to_now_ist(850.0, "2026-01-15", now_epoch=now_ist_1500) == 850.0  # old test date untouched
+
+    # Cross-midnight boarding feasibility: ETA 23:40 + 25m MCT = 00:05 (+1d)
+    # 23:55 (already infeasible) and 00:04 (+1d) (margin < MCT) must be excluded; 00:05 (+1d) accepted
+    rows = [
+        {"station": "CNB", "train": "40001", "name": "TooEarly", "depMin": 1435, "destination": "PRYJ"},  # 23:55
+        {"station": "CNB", "train": "40002", "name": "JustMissed", "depMin": 4, "destination": "PRYJ"},  # 00:04
+        {"station": "CNB", "train": "40003", "name": "Catchable", "depMin": 5, "destination": "PRYJ"},   # 00:05
+        {"station": "CNB", "train": "40004", "name": "DelayedCatch", "depMin": 1430, "destination": "PRYJ"},  # 23:50 + 30m = 00:20
+    ]
+    res = normalize_and_recommend_rows(
+        raw_rows=rows,
+        station="CNB",
+        eta_min_of_day=1420.0,  # 23:40
+        mct_min=25.0,
+        destination="PRYJ",
+        base_date="2026-12-18",
+        suppress_next_day_if_same_day=True,
+        status_lookup={"40004": {"status": "RUNNING", "delay_min": 30, "stale_min": 5}},
+    )
+    assert len(res.options) >= 1
+    assert res.options[0]["train"] == "40003"
+    assert res.options[0]["departureDate"] == "2026-12-19"
+    assert all(o["effectiveDepMin"] >= 1445 and o["marginOverMctMin"] >= 0 for o in res.options)
+    assert "40002" not in [o["train"] for o in res.options if o["departureDate"] == "2026-12-19"]

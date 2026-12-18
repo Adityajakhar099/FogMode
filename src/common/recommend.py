@@ -30,6 +30,37 @@ from math import ceil, isfinite
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def clamp_eta_to_now_ist(
+    eta_min_of_day: float,
+    base_date: Optional[str],
+    *,
+    now_epoch: Optional[float] = None,
+) -> float:
+    """Ensure a live feeder ETA is never in the past relative to current IST wall-clock time.
+
+    Applies only when `base_date` is within `[today_ist - 2d, today_ist]` (an active journey,
+    including multi-day/cross-midnight delays up to 48h) so historical replay dates or far-future
+    trips are never distorted. Prevents recommending backup trains that already departed when
+    the feeder's last projected ETA has elapsed.
+    """
+    if not base_date or not isfinite(float(eta_min_of_day)):
+        return float(eta_min_of_day)
+    try:
+        bd = date.fromisoformat(str(base_date).strip()[:10])
+    except ValueError:
+        return float(eta_min_of_day)
+    now_utc = datetime.fromtimestamp(float(now_epoch), tz=timezone.utc) if now_epoch is not None else datetime.now(timezone.utc)
+    now_ist = now_utc.astimezone(_IST)
+    day_diff = (now_ist.date() - bd).days
+    if 0 <= day_diff <= 2:
+        now_min_since_base = float(day_diff * 1440 + now_ist.hour * 60 + now_ist.minute)
+        if now_min_since_base > float(eta_min_of_day):
+            return now_min_since_base
+    return float(eta_min_of_day)
+
 from common.fogmode_risk import STALE_THRESHOLD_MIN, TrainStatus, normalize_train_status
 from common.observability import emit_dynamodb_error, emit_metrics
 
@@ -82,6 +113,55 @@ def _parse_stops(raw: Any) -> List[str]:
     return []
 
 
+_WEEKDAY_MAP = {
+    "mon": 0, "monday": 0,
+    "tue": 1, "tues": 1, "tuesday": 1,
+    "wed": 2, "wednesday": 2,
+    "thu": 3, "thur": 3, "thurs": 3, "thursday": 3,
+    "fri": 4, "friday": 4,
+    "sat": 5, "saturday": 5,
+    "sun": 6, "sunday": 6,
+}
+
+
+def _parse_running_days(raw: Any) -> Optional[Tuple[bool, ...]]:
+    """Parse optional operating-day schedule into a 7-tuple (Mon=0..Sun=6), or None if absent/unknown."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if len(s) == 7 and set(s.upper()) <= {"0", "1", "Y", "N", "T", "F"}:
+            return tuple(ch.upper() in ("1", "Y", "T") for ch in s)
+        tokens = [t.strip().lower() for t in s.replace(",", " ").split() if t.strip()]
+        if tokens and all(t in _WEEKDAY_MAP for t in tokens):
+            mask = [False] * 7
+            for t in tokens:
+                mask[_WEEKDAY_MAP[t]] = True
+            return tuple(mask)
+        return None
+    if isinstance(raw, dict):
+        mask = [False] * 7
+        matched = False
+        for k, v in raw.items():
+            idx = _WEEKDAY_MAP.get(str(k).strip().lower())
+            if idx is not None:
+                matched = True
+                mask[idx] = bool(v)
+        return tuple(mask) if matched else None
+    if isinstance(raw, (list, tuple)):
+        if len(raw) == 7 and all(isinstance(x, (bool, int)) for x in raw):
+            return tuple(bool(x) for x in raw)
+        mask = [False] * 7
+        matched = False
+        for x in raw:
+            idx = _WEEKDAY_MAP.get(str(x).strip().lower())
+            if idx is not None:
+                matched = True
+                mask[idx] = True
+        return tuple(mask) if matched else None
+    return None
+
+
 def _build_why_recommended(
     dest_match: str,
     destination: Optional[str],
@@ -91,12 +171,17 @@ def _build_why_recommended(
     status_verified: bool,
     is_demo: bool,
     duration_min: Optional[float] = None,
+    same_day: Optional[bool] = None,
 ) -> str:
     parts: List[str] = []
     if dest_match == "EXACT" and destination:
         parts.append(f"Direct to {destination}")
     elif dest_match == "INTERMEDIATE_STOP" and destination:
         parts.append(f"Stops at {destination}")
+    if same_day is True:
+        parts.append("same-day")
+    elif same_day is False:
+        parts.append("next-day")
     parts.append(f"~{wait_min}m wait")
     if duration_min is not None and isfinite(duration_min) and duration_min > 0:
         parts.append(f"~{round(duration_min / 60.0, 1)}h journey")
@@ -189,6 +274,9 @@ def _normalize_timetable_row(raw: Any, station: str) -> Optional[Dict[str, Any]]
     raw_arr = str(raw.get("arrLabel") or "").strip()
     if raw_arr:
         out_row["arrLabel"] = raw_arr
+    run_days = _parse_running_days(raw.get("runningDays") if "runningDays" in raw else raw.get("runDays"))
+    if run_days is not None:
+        out_row["runningDays"] = run_days
     return out_row
 
 
@@ -329,6 +417,7 @@ def _evaluate_candidates(
     max_rollover_days: int = 2,
     pre_malformed_count: int = 0,
     rank_weights: Optional[Dict[str, float]] = None,
+    suppress_next_day_if_same_day: bool = False,
 ) -> RecommendationResult:
     if (
         safety_margin_min is None
@@ -380,6 +469,8 @@ def _evaluate_candidates(
         "cancelled": 0,
         "short_terminated": 0,
         "insufficient_margin": 0,
+        "not_operating_on_date": 0,
+        "next_day_suppressed": 0,
     }
 
     valid_rows: List[Dict[str, Any]] = []
@@ -495,10 +586,17 @@ def _evaluate_candidates(
         saw_cancelled = False
         saw_short = False
         saw_insufficient = False
+        saw_not_operating = False
+        row_run_days = _parse_running_days(r.get("runningDays"))
 
         for offset in offsets:
             sched_eff_dep = dep + offset * 1440
-            dep_date_str = (base_date_obj + timedelta(days=offset)).isoformat() if base_date_obj else None
+            dep_date_obj = (base_date_obj + timedelta(days=offset)) if base_date_obj else None
+            dep_date_str = dep_date_obj.isoformat() if dep_date_obj else None
+            if dep_date_obj is not None and row_run_days is not None:
+                if not row_run_days[dep_date_obj.weekday()]:
+                    saw_not_operating = True
+                    continue
 
             raw_status = _lookup_backup_status(status_lookup, train, dep_date_str, stn)
             op_status = TrainStatus.UNKNOWN.value
@@ -647,7 +745,9 @@ def _evaluate_candidates(
             if status_clock_skew:
                 rank_score += weights["clock_skew"]
 
+            is_same_day = eff_day_offset == base_day_offset
             option: Dict[str, Any] = {
+                "station": stn,
                 "train": train,
                 "name": r["name"],
                 "destination": r["destination"],
@@ -661,6 +761,7 @@ def _evaluate_candidates(
                 "dayOffset": offset,
                 "estimatedDayOffset": eff_day_offset,
                 "nextDay": offset > 0,
+                "sameDay": is_same_day,
                 "departureDate": dep_date_str,
                 "estimatedDepartureDate": eff_dep_date if status_verified else None,
                 "waitMin": wait_min,
@@ -684,7 +785,7 @@ def _evaluate_candidates(
                 "source": source,
                 "kind": "demo-timetable" if row_is_demo else "timetable",
                 "whyRecommended": _build_why_recommended(
-                    r["_match"], r["destination"], wait_min, margin_status, margin_over_rec, status_verified, row_is_demo, row_dur
+                    r["_match"], r["destination"], wait_min, margin_status, margin_over_rec, status_verified, row_is_demo, row_dur, same_day=is_same_day
                 ),
                 "durationMin": row_dur,
                 "arrLabel": r.get("arrLabel"),
@@ -710,10 +811,21 @@ def _evaluate_candidates(
                 excluded["short_terminated"] += 1
             elif saw_insufficient:
                 excluded["insufficient_margin"] += 1
+            elif saw_not_operating:
+                excluded["not_operating_on_date"] += 1
 
-    candidates.sort(key=lambda pair: pair[0])
+    candidates.sort(key=lambda pair: (0 if pair[1].get("sameDay") else 1, pair[0]))
+    same_day_cands = [pair for pair in candidates if pair[1].get("sameDay")]
+    later_day_cands = [pair for pair in candidates if not pair[1].get("sameDay")]
+    if suppress_next_day_if_same_day and same_day_cands and later_day_cands:
+        excluded["next_day_suppressed"] = len(later_day_cands)
+        selected_cands = same_day_cands[:k]
+    else:
+        selected_cands = candidates[:k]
+        if not same_day_cands and later_day_cands:
+            warnings.append("No suitable same-day backup trains remain; showing next-day alternatives.")
     top_options: List[Dict[str, Any]] = []
-    for idx, (_, opt) in enumerate(candidates[:k], start=1):
+    for idx, (_, opt) in enumerate(selected_cands, start=1):
         opt["rank"] = idx
         top_options.append(opt)
 
@@ -790,6 +902,7 @@ def normalize_and_recommend_rows(
     feeder_eta_uncertain: bool = False,
     pre_malformed_count: int = 0,
     rank_weights: Optional[Dict[str, float]] = None,
+    suppress_next_day_if_same_day: bool = False,
     coverage_status_override: Optional[str] = None,
     kind_override: Optional[str] = None,
     include_legacy_flags: bool = False,
@@ -844,6 +957,7 @@ def normalize_and_recommend_rows(
         feeder_eta_uncertain=feeder_eta_uncertain,
         pre_malformed_count=malformed,
         rank_weights=rank_weights,
+        suppress_next_day_if_same_day=suppress_next_day_if_same_day,
     )
 
     for opt in res.options:
@@ -897,6 +1011,7 @@ def recommend_services_from_csv(
     feeder_eta_uncertain: bool = False,
     csv_path: Optional[Path] = None,
     rank_weights: Optional[Dict[str, float]] = None,
+    suppress_next_day_if_same_day: bool = False,
 ) -> RecommendationResult:
     """Return a structured `RecommendationResult` using the local curated demo CSV."""
     _validate_rank_weights(rank_weights)
@@ -920,6 +1035,7 @@ def recommend_services_from_csv(
         feeder_eta_uncertain=feeder_eta_uncertain,
         pre_malformed_count=malformed,
         rank_weights=rank_weights,
+        suppress_next_day_if_same_day=suppress_next_day_if_same_day,
     )
 
 
@@ -940,6 +1056,7 @@ def recommend_services(
     csv_path: Optional[Path] = None,
     rank_weights: Optional[Dict[str, float]] = None,
     allow_demo_fallback: bool = True,
+    suppress_next_day_if_same_day: bool = False,
 ) -> RecommendationResult:
     """Query DynamoDB timetable (falling back to curated demo CSV if empty) and return `RecommendationResult`."""
     _validate_rank_weights(rank_weights)
@@ -965,6 +1082,7 @@ def recommend_services(
             feeder_eta_uncertain=feeder_eta_uncertain,
             pre_malformed_count=ddb_malformed,
             rank_weights=rank_weights,
+            suppress_next_day_if_same_day=suppress_next_day_if_same_day,
         )
 
     if not allow_demo_fallback:
@@ -1006,6 +1124,7 @@ def recommend_services(
         feeder_eta_uncertain=feeder_eta_uncertain,
         pre_malformed_count=csv_malformed,
         rank_weights=rank_weights,
+        suppress_next_day_if_same_day=suppress_next_day_if_same_day,
     )
 
 

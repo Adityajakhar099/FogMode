@@ -378,6 +378,7 @@ def recommend_trains_between(
     now_min: Optional[float] = None,
     feeder_eta_uncertain: bool = False,
     rank_weights: Optional[Dict[str, float]] = None,
+    suppress_next_day_if_same_day: bool = False,
 ):
     """Fetch and normalize RailRadar trains-between through `common.recommend`.
 
@@ -450,6 +451,7 @@ def recommend_trains_between(
                 "isDemo": False,
                 "arrLabel": str(to.get("arrival") or ""),
                 "durationMin": row.get("duration"),
+                "runningDays": row.get("runningDays") or row.get("runDays") or tr.get("runningDays") or tr.get("runDays") or tr.get("daysOfRun"),
             }
         )
 
@@ -470,6 +472,7 @@ def recommend_trains_between(
         feeder_eta_uncertain=feeder_eta_uncertain,
         pre_malformed_count=pre_malformed,
         rank_weights=rank_weights,
+        suppress_next_day_if_same_day=suppress_next_day_if_same_day,
         coverage_status_override="LIVE_RAILRADAR",
         kind_override="live-timetable",
         include_legacy_flags=True,

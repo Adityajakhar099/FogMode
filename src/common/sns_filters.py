@@ -11,9 +11,11 @@ match lists:
 from __future__ import annotations
 
 import json
-from typing import Any, List
+from typing import Any, Callable, List, Optional
 
 from botocore.exceptions import ClientError
+
+from common.observability import log_event
 
 EMPTY_FILTER_SENTINEL = "__none__"
 
@@ -35,11 +37,20 @@ def ensure_email_subscription(
     email: str,
     trip_id: str,
     max_trips: int,
+    is_active_fn: Optional[Callable[[str], bool]] = None,
+    allow_subscribe: bool = True,
 ) -> str:
-    """Subscribe `email` or append `trip_id` to an existing confirmed subscription's FilterPolicy."""
+    """Subscribe `email` or append `trip_id` to an existing confirmed subscription's FilterPolicy.
+
+    If `max_trips` is reached and `is_active_fn` is provided, stale/ended trip IDs
+    are pruned from the FilterPolicy first so old journeys never silently block
+    alerts for new trips. Pass `allow_subscribe=False` when reconciling an already-
+    confirmed subscription from a caller without `sns:Subscribe` permission (e.g. Evaluator).
+    """
     target = str(email or "").strip().lower()
     if not target:
         return "none"
+    cap = max(1, int(max_trips))
     try:
         paginator = sns_client.get_paginator("list_subscriptions_by_topic")
         for page in paginator.paginate(TopicArn=topic_arn):
@@ -50,7 +61,16 @@ def ensure_email_subscription(
                         attrs = sns_client.get_subscription_attributes(SubscriptionArn=arn).get("Attributes", {})
                         ids = _parse_filter_ids(attrs.get("FilterPolicy"))
                         if trip_id not in ids:
-                            if len(ids) >= max(1, int(max_trips)):
+                            if len(ids) >= cap and is_active_fn is not None:
+                                ids = [tid for tid in ids if is_active_fn(tid)]
+                            if len(ids) >= cap:
+                                log_event(
+                                    severity="WARN",
+                                    service="fogmode-common",
+                                    operation="sns_ensure_subscription",
+                                    outcome="limit_reached",
+                                    fields={"tripId": trip_id, "cap": cap},
+                                )
                                 return "limit_reached"
                             ids = ids + [trip_id]
                             sns_client.set_subscription_attributes(
@@ -59,15 +79,40 @@ def ensure_email_subscription(
                                 AttributeValue=json.dumps({"tripId": ids}),
                             )
                         return "active"
+                    log_event(
+                        severity="INFO",
+                        service="fogmode-common",
+                        operation="sns_ensure_subscription",
+                        outcome="pending_confirmation",
+                        fields={"tripId": trip_id},
+                    )
                     return "pending_confirmation"
+        if not allow_subscribe:
+            return "not_found"
         sns_client.subscribe(
             TopicArn=topic_arn,
             Protocol="email",
             Endpoint=email.strip(),
             Attributes={"FilterPolicy": json.dumps({"tripId": [trip_id]})},
         )
+        log_event(
+            severity="INFO",
+            service="fogmode-common",
+            operation="sns_ensure_subscription",
+            outcome="subscribed_pending",
+            fields={"tripId": trip_id},
+        )
         return "pending_confirmation"
-    except ClientError:
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "ClientError")
+        log_event(
+            severity="ERROR",
+            service="fogmode-common",
+            operation="sns_ensure_subscription",
+            outcome="failure",
+            error_category="sns_error",
+            fields={"tripId": trip_id, "errorCode": code},
+        )
         return "error"
 
 
@@ -107,5 +152,14 @@ def remove_trip_from_email_subscription(
                     )
                     return "removed"
         return "not_found"
-    except ClientError:
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "ClientError")
+        log_event(
+            severity="ERROR",
+            service="fogmode-common",
+            operation="sns_remove_subscription",
+            outcome="failure",
+            error_category="sns_error",
+            fields={"tripId": trip_id, "errorCode": code},
+        )
         return "error"

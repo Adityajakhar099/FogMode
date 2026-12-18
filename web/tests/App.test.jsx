@@ -191,68 +191,14 @@ beforeEach(() => {
   authMock.signOut.mockResolvedValue();
 });
 
-describe("App — Authentication & Session Isolation", () => {
-  it("supports sign-up, confirm, sign-in, saved trips, and clears email on sign-out", async () => {
-    const user = userEvent.setup();
-    authMock.isAuthConfigured.mockReturnValue(true);
-    authMock.signUp.mockResolvedValue({});
-    authMock.confirmSignUp.mockResolvedValue({});
-    authMock.signIn.mockResolvedValueOnce({ accessToken: "tok-a", email: "alice@example.com", sub: "u-a" });
-    apiMock.listTrips.mockResolvedValueOnce({
-      trips: [
-        { tripId: "t-act", status: "ACTIVE", leg1: { train: "12424" }, leg2: { train: "12418" }, transferStn: "CNB", state: "SAFE" },
-        { tripId: "t-end", status: "ENDED", leg1: { train: "11111" }, leg2: { train: "22222" }, transferStn: "CNB", state: "SAFE" }
-      ]
-    });
-
-    render(<App />);
-    expect(screen.getByText("Sign in to Fog Mode")).toBeInTheDocument();
-
-    // Sign up -> Confirm -> Sign in
-    await user.click(screen.getByRole("button", { name: /need an account\? sign up/i }));
-    await user.type(screen.getByLabelText(/email/i), "alice@example.com");
-    await user.type(screen.getByLabelText(/password/i), "StrongPass1");
-    await user.click(screen.getByRole("button", { name: /create account/i }));
-    expect(await screen.findByText(/verify your email/i)).toBeInTheDocument();
-
-    await user.type(screen.getByLabelText(/verification code/i), "123456");
-    await user.click(screen.getByRole("button", { name: /confirm email/i }));
-    expect(await screen.findByText(/email verified/i)).toBeInTheDocument();
-
-    await user.type(screen.getByLabelText(/password/i), "StrongPass1");
-    await user.click(screen.getByRole("button", { name: /^sign in$/i }));
-
-    // Active saved trip shown; ended trip available under Past / Ended Journeys
-    expect(await screen.findByText(/12424 → CNB → 12418/)).toBeInTheDocument();
-    expect(screen.getByText(/Past \/ Ended Journeys \(1\)/)).toBeInTheDocument();
-    expect(screen.getByLabelText(/alert email/i)).toHaveValue("alice@example.com");
-
-    // Sign out clears session & email so User B never sees Alice's email
-    await user.click(screen.getByRole("button", { name: /sign out/i }));
-    expect(await screen.findByText("Sign in to Fog Mode")).toBeInTheDocument();
-
-    authMock.signIn.mockResolvedValueOnce({ accessToken: "tok-b", email: "bob@example.com", sub: "u-b" });
-    apiMock.listTrips.mockResolvedValueOnce({ trips: [] });
-    await user.clear(screen.getByLabelText(/email/i));
-    await user.type(screen.getByLabelText(/email/i), "bob@example.com");
-    await user.type(screen.getByLabelText(/password/i), "BobPass123");
-    await user.click(screen.getByRole("button", { name: /^sign in$/i }));
-    expect(await screen.findByLabelText(/alert email/i)).toHaveValue("bob@example.com");
-  });
-
-  it("shows Server Offline pill when health check fails and displays sign-in error", async () => {
-    const user = userEvent.setup();
+describe("App — Direct Access & Health Status", () => {
+  it("opens directly into the planner without a login gate and shows Server Offline pill when health check fails", async () => {
     apiMock.health.mockRejectedValue(new Error("down"));
-    authMock.isAuthConfigured.mockReturnValue(true);
-    authMock.signIn.mockRejectedValue(new Error("Incorrect username or password"));
 
     render(<App />);
     expect(await screen.findByText("Server Offline")).toBeInTheDocument();
-
-    await user.type(screen.getByLabelText(/email/i), "bad@example.com");
-    await user.type(screen.getByLabelText(/password/i), "WrongPass1");
-    await user.click(screen.getByRole("button", { name: /^sign in$/i }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Incorrect username or password");
+    expect(screen.queryByText("Sign in to Fog Mode")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /live trains/i })).toBeInTheDocument();
   });
 });
 
@@ -267,12 +213,11 @@ describe("App — Live & Demo Journey Creation Forms", () => {
     apiMock.getTrip.mockResolvedValue(makeMultiLegDetail());
 
     render(<App />);
-    expect(await screen.findByText(/local\/unconfigured auth mode/i)).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /live trains/i })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("tab", { name: /live trains/i })).toHaveAttribute("aria-selected", "true");
 
     // Live train inputs start empty (no hardcoded train numbers)
-    const t1Input = screen.getByLabelText(/train 1 number/i);
-    const t2Input = screen.getByLabelText(/train 2 number/i);
+    const t1Input = screen.getByLabelText(/^train 1 number$/i);
+    const t2Input = screen.getByLabelText(/^train 2 number$/i);
     expect(t1Input).toHaveValue("");
     expect(t2Input).toHaveValue("");
 
@@ -427,16 +372,39 @@ describe("App — Multi-Leg Dashboard, Hotels, Alerts & Explainer", () => {
       },
       snapshots: [],
       alerts: [],
-      options: [{ train: "12394", name: "Backup Exp", depLabel: "16:00", depMin: 960, waitMin: 90, isDemo: true }]
+      options: [
+        {
+          station: "CNB",
+          train: "12394",
+          name: "Backup Exp",
+          depLabel: "16:00",
+          departureDate: "2026-12-18",
+          depMin: 960,
+          waitMin: 90,
+          marginOverMctMin: 70,
+          isDemo: true
+        }
+      ]
     };
     localStorage.setItem("fogmode_last_trip_v2", JSON.stringify(detail));
     apiMock.getTrip.mockResolvedValue(detail);
 
-    render(<App />);
+    const { container } = render(<App />);
     const banner = await screen.findByRole("status");
     expect(within(banner).getByText("DISRUPTED")).toBeInTheDocument();
     expect(screen.getByText(/Demo — not live/i)).toBeInTheDocument();
     expect(screen.getByText(/Backup Exp/)).toBeInTheDocument();
+    expect(screen.getByText(/From CNB on 2026-12-18/)).toBeInTheDocument();
+    expect(screen.getByText(/\+70m margin/)).toBeInTheDocument();
     expect(screen.getByTestId("blend-leg1")).toHaveTextContent("Blended: 80% live / 20% historical prior");
+
+    // Theme toggle switches root data-theme between light and dark without error
+    const themeRoot = container.firstElementChild;
+    expect(themeRoot).toHaveAttribute("data-theme", "light");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /switch to dark theme/i }));
+    expect(themeRoot).toHaveAttribute("data-theme", "dark");
+    await user.click(screen.getByRole("button", { name: /switch to light theme/i }));
+    expect(themeRoot).toHaveAttribute("data-theme", "light");
   });
 });

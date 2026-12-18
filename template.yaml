@@ -67,6 +67,7 @@ Globals:
         TRIPS_TABLE: !Ref TripsTable
         SNAPSHOTS_TABLE: !Ref SnapshotsTable
         TIMETABLE_TABLE: !Ref TimetableTable
+        USERS_TABLE: !Ref UsersTable
         ALERT_TOPIC_ARN: !Ref AlertTopic
         RAILRADAR_SSM_PARAM: /fogmode/railradar_api_key
         SNAPSHOT_RETENTION_DAYS: !Ref SnapshotRetentionDays
@@ -124,15 +125,6 @@ Resources:
       DefaultRouteSettings:
         ThrottlingBurstLimit: 20
         ThrottlingRateLimit: 10
-      Auth:
-        DefaultAuthorizer: CognitoJwt
-        Authorizers:
-          CognitoJwt:
-            IdentitySource: $request.header.Authorization
-            JwtConfiguration:
-              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${FogModeUserPool}'
-              audience:
-                - !Ref FogModeUserPoolClient
       CorsConfiguration:
         AllowOrigins:
           - https://main.d360c8gxcgo7y0.amplifyapp.com
@@ -146,6 +138,7 @@ Resources:
         AllowHeaders:
           - content-type
           - authorization
+          - x-trip-token
 
   TripsTable:
     Type: AWS::DynamoDB::Table
@@ -204,6 +197,17 @@ Resources:
           KeyType: HASH
         - AttributeName: depKey
           KeyType: RANGE
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
 
   AlertTopic:
     Type: AWS::SNS::Topic
@@ -304,13 +308,15 @@ Resources:
         Variables:
           EVALUATOR_ARN: !GetAtt EvaluatorFunction.Arn
           SCHEDULER_ROLE_ARN: !GetAtt SchedulerExecutionRole.Arn
-          AUTH_REQUIRED: 'true'
+          AUTH_REQUIRED: 'false'
           COGNITO_USER_POOL_ID: !Ref FogModeUserPool
           MAX_ACTIVE_TRIPS_PER_USER: '5'
           MAX_SNS_TRIPS_PER_EMAIL: '5'
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref TripsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
         - DynamoDBReadPolicy:
             TableName: !Ref SnapshotsTable
         - DynamoDBReadPolicy:
@@ -345,16 +351,12 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /health
             Method: GET
-            Auth:
-              Authorizer: NONE
         Scenarios:
           Type: HttpApi
           Properties:
             ApiId: !Ref HttpApi
             Path: /scenarios
             Method: GET
-            Auth:
-              Authorizer: NONE
         Weather:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: '/weather/{station}', Method: GET }
@@ -364,6 +366,18 @@ Resources:
         RailRadarTrain:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: '/railradar/train/{number}', Method: GET }
+        GetProfile:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /me, Method: GET }
+        UpdateProfile:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /me, Method: PATCH }
+        AddSearchHistory:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /me/history, Method: POST }
+        ClearSearchHistory:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /me/history, Method: DELETE }
         ListTrips:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: /trips, Method: GET }
@@ -952,6 +966,8 @@ Outputs:
     Value: !Ref SnapshotsTable
   TimetableTableName:
     Value: !Ref TimetableTable
+  UsersTableName:
+    Value: !Ref UsersTable
   AlertTopicArn:
     Value: !Ref AlertTopic
   OpsAlarmTopicArn:

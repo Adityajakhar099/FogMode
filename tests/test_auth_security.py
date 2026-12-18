@@ -219,8 +219,10 @@ def test_sns_email_mismatch_and_cognito_get_user_verification(wired_app, monkeyp
 
 
 def test_sns_per_email_trip_cap_returns_limit_reached(wired_app, monkeypatch):
-    api, _, _, _, _, sns_mock, _ = wired_app
+    api, _, trips, _, _, sns_mock, _ = wired_app
     monkeypatch.setenv("MAX_SNS_TRIPS_PER_EMAIL", "5")
+    for tid in ("t1", "t2", "t3", "t4", "t5"):
+        trips.put_item({"tripId": tid, "email": "alice@example.com", "status": "ACTIVE"})
     paginator = MagicMock()
     paginator.paginate.return_value = [
         {
@@ -241,6 +243,19 @@ def test_sns_per_email_trip_cap_returns_limit_reached(wired_app, monkeypatch):
     status = api._ensure_email_subscription("alice@example.com", "t6")
     assert status == "limit_reached"
     sns_mock.set_subscription_attributes.assert_not_called()
+
+
+def test_sns_prunes_stale_ended_trips_before_enforcing_cap(wired_app, monkeypatch):
+    api, _, trips, _, _, sns_mock, _ = wired_app
+    monkeypatch.setenv("MAX_SNS_TRIPS_PER_EMAIL", "5")
+    # Only t1 is still ACTIVE; t2 is ENDED and t3..t5 no longer exist in DynamoDB
+    trips.put_item({"tripId": "t1", "email": "alice@example.com", "status": "ACTIVE"})
+    trips.put_item({"tripId": "t2", "email": "alice@example.com", "status": "ENDED"})
+    state = _mock_sns_filter(sns_mock, "alice@example.com", ["t1", "t2", "t3", "t4", "t5"])
+
+    status = api._ensure_email_subscription("alice@example.com", "t6")
+    assert status == "active"
+    assert json.loads(state["policy"]) == {"tripId": ["t1", "t6"]}
 
 
 def test_railradar_train_validation_and_rate_limit(wired_app, monkeypatch):
@@ -300,15 +315,12 @@ def test_template_yaml_contains_phase_6b_auth_and_gsi_resources():
         "Type: AWS::Cognito::UserPoolClient",
         "GenerateSecret: false",
         "PreventUserExistenceErrors: ENABLED",
-        "DefaultAuthorizer: CognitoJwt",
-        "IdentitySource: $request.header.Authorization",
         "- authorization",
         "IndexName: UserIdIndex",
-        "AUTH_REQUIRED: 'true'",
+        "AUTH_REQUIRED: 'false'",
         "COGNITO_USER_POOL_ID: !Ref FogModeUserPool",
         "MAX_ACTIVE_TRIPS_PER_USER: '5'",
         "MAX_SNS_TRIPS_PER_EMAIL: '5'",
-        "Authorizer: NONE",
         "ListTrips:",
         "CognitoUserPoolId:",
         "CognitoUserPoolClientId:",

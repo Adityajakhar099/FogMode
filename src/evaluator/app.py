@@ -31,7 +31,7 @@ from common.fogmode_risk import (
     should_alert,
 )
 from common.historical_priors import build_trip_historical_context
-from common.messages import render_alert
+from common.messages import render_alert, sanitize_sns_subject
 from common.observability import (
     categorize_error,
     emit_dynamodb_error,
@@ -45,8 +45,8 @@ from common.prospective import (
     should_capture_snapshot,
 )
 from common.providers import get_provider
-from common.recommend import recommend_services
-from common.sns_filters import remove_trip_from_email_subscription
+from common.recommend import clamp_eta_to_now_ist, recommend_services
+from common.sns_filters import ensure_email_subscription, remove_trip_from_email_subscription
 from common.weather import get_corridor_fog, get_route_weather
 
 ddb = boto3.resource("dynamodb")
@@ -1751,6 +1751,8 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
         recommendation_note = None
         if r_l1_reaches and r_mu1 is not None and r_sd1 is not None:
             cautious_arr = float(r_trip["arrMinOfDay"]) + cautious_eta_delay(r_mu1, r_sd1)
+            if prov_name != "sim":
+                cautious_arr = clamp_eta_to_now_ist(cautious_arr, r_date, now_epoch=now_epoch)
             r_dest = str(r_trip["destStn"]) if r_trip.get("destStn") else None
             r_unc_flag = r_unc in ("HIGH", "INSUFFICIENT_DATA")
             rec = None
@@ -1767,6 +1769,7 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
                     base_date=r_date,
                     status_lookup=lambda tn, dd, st: get_cached_live_train(tn, dd, st, leg="leg2"),
                     feeder_eta_uncertain=r_unc_flag,
+                    suppress_next_day_if_same_day=True,
                 )
                 if live_rec.options:
                     rec = live_rec
@@ -1781,6 +1784,7 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
                     base_date=r_date,
                     feeder_eta_uncertain=r_unc_flag,
                     allow_demo_fallback=(prov_name == "sim"),
+                    suppress_next_day_if_same_day=True,
                 )
             opts = rec.options
             recommendation_note = rec.explanation
@@ -1810,16 +1814,53 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
             weather_is_partial=r_wpart,
             platform_changes=new_platform_changes if new_platform_changes else None,
         )
+        # Reconcile FilterPolicy for subscriptions that were PendingConfirmation when this trip was created.
+        sub_email = str(t.get("email") or "").strip()
+        if sub_email and str(t.get("subscriptionStatus") or "") != "active":
+            try:
+                max_sns = max(1, int(os.environ.get("MAX_SNS_TRIPS_PER_EMAIL", "5")))
+            except ValueError:
+                max_sns = 5
+            rec_status = ensure_email_subscription(
+                sns, TOPIC, sub_email, trip_id, max_trips=max_sns, allow_subscribe=False
+            )
+            if rec_status == "active":
+                try:
+                    TRIPS.update_item(
+                        Key={"tripId": trip_id},
+                        UpdateExpression="SET subscriptionStatus = :st",
+                        ExpressionAttributeValues={":st": "active"},
+                    )
+                except Exception:
+                    pass
+        safe_subject = sanitize_sns_subject(subject)
         try:
-            sns.publish(
+            pub_res = sns.publish(
                 TopicArn=TOPIC,
-                Subject=subject[:100],
+                Subject=safe_subject,
                 Message=body,
                 MessageAttributes={"tripId": {"DataType": "String", "StringValue": trip_id}},
             )
             alert_delivered = True
             emit_metrics({"SnsPublishSuccess": 1}, dimensions={"Service": "fogmode-evaluator"})
-        except ClientError as exc:
+            log_event(
+                severity="INFO",
+                service="fogmode-evaluator",
+                operation="sns_publish",
+                request_id=req_id,
+                outcome="success",
+                fields={
+                    "tripId": trip_id,
+                    "messageId": pub_res.get("MessageId") if isinstance(pub_res, dict) else None,
+                    "why": why,
+                },
+            )
+        except Exception as exc:
+            err_code = (
+                exc.response.get("Error", {}).get("Code", type(exc).__name__)
+                if isinstance(exc, ClientError)
+                else type(exc).__name__
+            )
             emit_metrics({"SnsPublishFailure": 1}, dimensions={"Service": "fogmode-evaluator"})
             log_event(
                 severity="ERROR",
@@ -1828,7 +1869,7 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
                 request_id=req_id,
                 outcome="failure",
                 error_category="sns_error",
-                fields={"msg": "sns_publish_failed", "tripId": trip_id, "errorCode": exc.response.get("Error", {}).get("Code", "ClientError")},
+                fields={"msg": "sns_publish_failed", "tripId": trip_id, "errorCode": err_code},
             )
 
     if finished_sim:
