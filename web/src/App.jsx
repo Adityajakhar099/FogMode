@@ -49,6 +49,7 @@ import JourneyMap from "./JourneyMap";
 import {
   computeJourneyGap,
   dedupeUncertaintyReasons,
+  evaluateStayNeed,
   fmtCachedTime,
   fmtClock,
   fmtMinutes,
@@ -764,6 +765,7 @@ export default function App() {
     platformChanges,
     safeTransferIdx
   );
+  const stayNeed = evaluateStayNeed(activeTrip);
 
   const chartData = snapshots.map((s, idx) => ({
     time: isSim ? fmtClock(s.nowMin) : `Check ${idx + 1}`,
@@ -1953,12 +1955,21 @@ export default function App() {
               )}
             </div>
 
-            {/* NEARBY HOTEL LOCATIONS (OpenStreetMap Overpass — on demand) */}
-            <div className="compact-card">
+            {/* INTERCHANGE WAITING ROOMS & NEARBY HOTELS (Case 1: Missed/At-Risk, Case 2: Long Wait) */}
+            <div
+              className={`compact-card${
+                stayNeed.recommended ? ` stay-card-${stayNeed.tone}` : ""
+              }`}
+            >
               <h3>
                 <span>
-                  <MapPin size={14} color="#0B57D0" aria-hidden="true" style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                  Nearby Hotels ({activeTrip.transferStn})
+                  <MapPin
+                    size={14}
+                    color={stayNeed.tone === "danger" ? "#b91c1c" : stayNeed.tone === "warn" ? "#b45309" : "#0B57D0"}
+                    aria-hidden="true"
+                    style={{ verticalAlign: "-2px", marginRight: 5 }}
+                  />
+                  {stayNeed.recommended ? stayNeed.title : `Nearby Hotels & Waiting Rooms (${activeTrip.transferStn})`}
                 </span>
                 <button
                   type="button"
@@ -1969,6 +1980,46 @@ export default function App() {
                   {hotelsLoading ? "Searching..." : "Find Nearby Hotels"}
                 </button>
               </h3>
+              {stayNeed.recommended && (
+                <div className={`stay-reason-banner stay-reason-${stayNeed.tone}`} role="note">
+                  <div style={{ fontWeight: 700, fontSize: "0.78rem", marginBottom: 2 }}>
+                    {stayNeed.reason === "MISSED_OR_AT_RISK"
+                      ? "Case 1 · Missed / High-Risk Connection Support"
+                      : "Case 2 · Long Interchange Wait Support"}
+                  </div>
+                  <div>{stayNeed.message}</div>
+                  <div className="stay-quick-links">
+                    <a
+                      href="https://www.rr.irctc.co.in/home"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="stay-book-pill primary"
+                    >
+                      Book IRCTC Retiring Room
+                    </a>
+                    <a
+                      href={`https://www.google.com/travel/hotels?q=${encodeURIComponent(
+                        `hotels near ${activeTrip.transferStn} railway station`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="stay-book-pill"
+                    >
+                      Book Nearby Hotel
+                    </a>
+                    <a
+                      href={`https://www.google.com/search?q=${encodeURIComponent(
+                        `hourly rooms near ${activeTrip.transferStn} railway station`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="stay-book-pill"
+                    >
+                      Hourly Rooms
+                    </a>
+                  </div>
+                </div>
+              )}
               {hotelsError && (
                 <p className="muted" role="alert" style={{ margin: "4px 0 0", fontSize: "0.78rem", color: "#b91c1c" }}>
                   {hotelsError}
@@ -1982,6 +2033,7 @@ export default function App() {
                   {hotelsData.status === "OK" && hotelsData.hotels?.length > 0 ? (
                     hotelsData.hotels.map((h) => {
                       const safeUrl = getSafeHttpUrl(h.website);
+                      const safeBookUrl = getSafeHttpUrl(h.bookingUrl);
                       return (
                         <div key={h.id} className="hotel-item">
                           <div style={{ flex: 1, minWidth: 0 }}>
@@ -1990,21 +2042,67 @@ export default function App() {
                               {String(h.category || "lodging").replace("_", " ")}
                               {h.address ? ` · ${h.address}` : ""}
                             </div>
-                            {safeUrl && (
-                              <a
-                                href={safeUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                style={{ fontSize: "0.72rem", color: "#0B57D0" }}
-                              >
-                                Website
-                              </a>
-                            )}
+                            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 3 }}>
+                              {safeUrl && (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{ fontSize: "0.72rem", color: "#0B57D0" }}
+                                >
+                                  Website
+                                </a>
+                              )}
+                              {safeBookUrl && (
+                                <a
+                                  href={safeBookUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{ fontSize: "0.72rem", fontWeight: 700, color: "#15803d" }}
+                                >
+                                  Book / Check Rooms →
+                                </a>
+                              )}
+                            </div>
                           </div>
                           <span className="badge">{h.distanceM} m</span>
                         </div>
                       );
                     })
+                  ) : Array.isArray(hotelsData.waitingRooms) && hotelsData.waitingRooms.length > 0 ? (
+                    <div>
+                      <div className="muted" style={{ fontSize: "0.73rem", marginBottom: 4 }}>
+                        Live map lookup was busy — showing station waiting rooms &amp; nearby hotels at {activeTrip.transferStn}:
+                      </div>
+                      {hotelsData.waitingRooms.map((w) => {
+                        const safeBookUrl = getSafeHttpUrl(w.bookingUrl);
+                        return (
+                          <div key={w.id} className="hotel-item">
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: "0.8rem", color: "#0B1F3A" }}>
+                                {w.name}
+                                {w.hourly && <span className="hourly-tag">Hourly</span>}
+                              </div>
+                              <div className="muted" style={{ fontSize: "0.72rem" }}>
+                                {String(w.category || "waiting_room").replace("_", " ")}
+                                {w.address ? ` · ${w.address}` : ""}
+                              </div>
+                              {safeBookUrl && (
+                                <a
+                                  href={safeBookUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{ fontSize: "0.72rem", fontWeight: 700, color: "#15803d" }}
+                                >
+                                  Book Room →
+                                </a>
+                              )}
+                            </div>
+                            <span className="badge">{w.distanceM} m</span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
                     <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.78rem" }}>
                       {hotelsData.status === "COORDINATES_UNAVAILABLE"
@@ -2014,6 +2112,42 @@ export default function App() {
                           : "No nearby lodging locations were found within the search radius."}
                     </p>
                   )}
+                  {Array.isArray(hotelsData.waitingRooms) &&
+                    hotelsData.waitingRooms.length > 0 &&
+                    hotelsData.status === "OK" &&
+                    hotelsData.hotels?.length > 0 && (
+                      <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px dashed #cbd5e1" }}>
+                        <div style={{ fontWeight: 700, fontSize: "0.75rem", color: "#0B1F3A", marginBottom: 4 }}>
+                          Station Waiting Rooms (IRCTC Retiring Rooms)
+                        </div>
+                        {hotelsData.waitingRooms
+                          .filter((w) => w.category === "retiring_room")
+                          .map((w) => {
+                            const safeBookUrl = getSafeHttpUrl(w.bookingUrl);
+                            return (
+                              <div key={w.id} className="hotel-item">
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div style={{ fontWeight: 700, fontSize: "0.78rem", color: "#0B1F3A" }}>
+                                    {w.name} <span className="hourly-tag">Hourly</span>
+                                  </div>
+                                  <div className="muted" style={{ fontSize: "0.72rem" }}>{w.address}</div>
+                                  {safeBookUrl && (
+                                    <a
+                                      href={safeBookUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      style={{ fontSize: "0.72rem", fontWeight: 700, color: "#15803d" }}
+                                    >
+                                      Book on IRCTC →
+                                    </a>
+                                  )}
+                                </div>
+                                <span className="badge">{w.distanceM} m</span>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
                   <div className="muted" style={{ fontSize: "0.68rem", marginTop: 6 }}>
                     {hotelsData.attribution || "© OpenStreetMap contributors"}
                   </div>

@@ -5,6 +5,7 @@ import {
   computeJourneyGap,
   dedupeUncertaintyReasons,
   escapeHtml,
+  evaluateStayNeed,
   fmtCachedTime,
   fmtClock,
   fmtMinutes,
@@ -251,5 +252,49 @@ describe("status, uncertainty, provenance, and legacy trip compatibility", () =>
     assert.equal(isDemoOption({ isDemo: true }), true);
     assert.equal(isDemoOption({ kind: "demo-timetable" }), true);
     assert.equal(isDemoOption({ source: "railradar-live", isDemoData: false }), false);
+  });
+});
+
+describe("evaluateStayNeed (interchange waiting rooms & hotels)", () => {
+  it("triggers Case 1 for missed / high-risk connections and Case 2 for long waits when Train 2 is late", () => {
+    const missed = evaluateStayNeed({
+      transferStn: "CNB",
+      state: "CRITICAL",
+      gapMin: 45,
+      mctMin: 20,
+      mu: 65,
+      muConn: 0,
+      leg1: { train: "12424" },
+      leg2: { train: "12418" }
+    });
+    assert.equal(missed.recommended, true);
+    assert.equal(missed.reason, "MISSED_OR_AT_RISK");
+    assert.equal(missed.tone, "danger");
+
+    const longWait = evaluateStayNeed({
+      transferStn: "CNB",
+      state: "SAFE",
+      gapMin: 50,
+      mctMin: 20,
+      mu: 0,
+      muConn: 110,
+      leg1: { train: "12424" },
+      leg2: { train: "12418" }
+    });
+    assert.equal(longWait.recommended, true);
+    assert.equal(longWait.reason, "LONG_WAIT");
+    assert.equal(longWait.tone, "warn");
+    assert.equal(longWait.waitMin, 160);
+
+    const normal = evaluateStayNeed({
+      transferStn: "CNB",
+      state: "SAFE",
+      gapMin: 45,
+      mctMin: 20,
+      mu: 5,
+      muConn: 5
+    });
+    assert.equal(normal.recommended, false);
+    assert.equal(normal.reason, null);
   });
 });

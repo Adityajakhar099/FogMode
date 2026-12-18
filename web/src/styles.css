@@ -1082,3 +1082,78 @@ details.diag-box summary {
   color: var(--safe);
   margin-top: 2px;
 }
+
+.stay-card-danger {
+  border-color: #fca5a5;
+  background: #fffafa;
+}
+
+.stay-card-warn {
+  border-color: #fcd34d;
+  background: #fffdf5;
+}
+
+.stay-reason-banner {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 0.75rem;
+  line-height: 1.38;
+}
+
+.stay-reason-danger {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #7f1d1d;
+}
+
+.stay-reason-warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #78350f;
+}
+
+.stay-quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.stay-book-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-decoration: none;
+  background: #fff;
+  color: var(--navy);
+  border: 1px solid #cbd5e1;
+}
+
+.stay-book-pill:hover {
+  background: #f1f5f9;
+}
+
+.stay-book-pill.primary {
+  background: var(--blue);
+  color: #fff;
+  border-color: var(--blue);
+}
+
+.stay-book-pill.primary:hover {
+  background: #0842a0;
+}
+
+.hourly-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  background: #dcfce7;
+  color: #166534;
+}
