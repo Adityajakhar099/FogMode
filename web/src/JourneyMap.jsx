@@ -608,22 +608,20 @@ export default function JourneyMap({ trip, stations, options = [], hotels = [], 
     <div className="map-shell">
       <div ref={containerRef} className="leaflet-canvas" />
 
-      {/* FLOATING LIVE INTERCHANGE OUTCOME HUD (Top-Left of Map) */}
-      <div className={`map-outcome-hud hud-${outcome.tone}`}>
+      {/* SLIM, DECLUTTERED INTERCHANGE OUTCOME PILL (Top-Left of Map) */}
+      <div className={`map-outcome-hud map-hud-slim hud-${outcome.tone}`}>
         <div className="hud-top">
           <span className="hud-badge">{outcome.badge}</span>
           {isSim && <span className="hud-clock">Clock {fmtClock(trip?.simNowMin)}</span>}
         </div>
         <div className="hud-headline">{outcome.headline}</div>
-        <div className="hud-detail">{outcome.detail}</div>
         <div className="hud-meta">
           <span>🚆 T1: <strong>{outcome.t1Clock}</strong></span>
           <span>🚆 T2: <strong>{outcome.t2Clock}</strong></span>
         </div>
-        <div className="hud-first">{outcome.firstArriver}</div>
         {outcome.code === "MISSED" && topBackup && (
           <div className="hud-backup">
-            Next Catchable Backup: <strong>{topBackup.depLabel} · {topBackup.train} {topBackup.name}</strong> (Wait ~{topBackup.waitMin}m)
+            Next Backup: <strong>{topBackup.depLabel} · {topBackup.train} {topBackup.name}</strong>
           </div>
         )}
       </div>
