@@ -160,7 +160,9 @@ function makeMultiLegDetail() {
           leg2Status: "UNKNOWN",
           leg2DataStatus: "MISSING",
           conditionalOnLeg2Schedule: true,
-          staleMin: 40
+          staleMin: 40,
+          priorTransferAffected: true,
+          priorTransferReason: "Earlier transfer T1 at CNB is CRITICAL."
         }
       ],
       platformChanges: [
@@ -220,9 +222,9 @@ describe("App — Authentication & Session Isolation", () => {
     await user.type(screen.getByLabelText(/password/i), "StrongPass1");
     await user.click(screen.getByRole("button", { name: /^sign in$/i }));
 
-    // Active saved trip shown; ended trip filtered out
+    // Active saved trip shown; ended trip available under Past / Ended Journeys
     expect(await screen.findByText(/12424 → CNB → 12418/)).toBeInTheDocument();
-    expect(screen.queryByText(/11111 → CNB → 22222/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Past \/ Ended Journeys \(1\)/)).toBeInTheDocument();
     expect(screen.getByLabelText(/alert email/i)).toHaveValue("alice@example.com");
 
     // Sign out clears session & email so User B never sees Alice's email
@@ -268,17 +270,27 @@ describe("App — Live & Demo Journey Creation Forms", () => {
     expect(await screen.findByText(/local\/unconfigured auth mode/i)).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /live trains/i })).toHaveAttribute("aria-selected", "true");
 
+    // Live train inputs start empty (no hardcoded train numbers)
+    const t1Input = screen.getByLabelText(/train 1 number/i);
+    const t2Input = screen.getByLabelText(/train 2 number/i);
+    expect(t1Input).toHaveValue("");
+    expect(t2Input).toHaveValue("");
+
     // Load Train 1
+    await user.type(t1Input, "12424");
     const loadBtns = screen.getAllByRole("button", { name: /load route/i });
     await user.click(loadBtns[0]);
     expect(await screen.findByText(/Rajdhani Express/)).toBeInTheDocument();
 
     // Load Train 2 that misses CNB
+    await user.type(t2Input, "99999");
     await user.click(screen.getAllByRole("button", { name: /load route/i })[1]);
     expect(await screen.findByText(/does not stop at/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /analyze & protect my connection/i })).toBeDisabled();
 
     // Load valid Train 2
+    await user.clear(t2Input);
+    await user.type(t2Input, "12310");
     await user.click(screen.getAllByRole("button", { name: /load route/i })[1]);
     expect(await screen.findByText(/Tejas Rajdhani/)).toBeInTheDocument();
 
@@ -339,6 +351,8 @@ describe("App — Multi-Leg Dashboard, Hotels, Alerts & Explainer", () => {
     const t2Tab = screen.getByRole("tab", { name: /T2: PRYJ/i });
     await user.click(t2Tab);
     expect(t2Tab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("data-freshness-badge")).toHaveTextContent("STALE");
+    expect(screen.getByText(/Earlier transfer T1 at CNB is CRITICAL/)).toBeInTheDocument();
     expect(screen.getByText(/uncalibrated risk score \(not a calibrated probability\)/i)).toBeInTheDocument();
     expect(screen.getByText(/PF 1 → PF 3/)).toBeInTheDocument();
     expect(screen.getByText(/PF 4 → PF 7/)).toBeInTheDocument();
@@ -360,11 +374,13 @@ describe("App — Multi-Leg Dashboard, Hotels, Alerts & Explainer", () => {
       status: "OK",
       disclaimer: "Locations only. Live room availability is not verified.",
       hotels: [
-        { id: "h1", name: "Safe Lodge", category: "hotel", distanceM: 250, website: "https://safelodge.example" },
+        { id: "h1", name: "Safe Lodge", category: "hotel", distanceM: 250, lat: 25.4412, lon: 81.8321, phone: "+91-532-123456", website: "https://safelodge.example" },
         { id: "h2", name: "Bad Link Inn", category: "hotel", distanceM: 310, website: "javascript:alert(1)" }
       ]
     });
     expect(await screen.findByText("Safe Lodge")).toBeInTheDocument();
+    expect(screen.getByText("+91-532-123456")).toHaveAttribute("href", "tel:+91532123456");
+    expect(screen.getByText(/25\.4412, 81\.8321/)).toBeInTheDocument();
     expect(screen.getByText(/not verified/i)).toBeInTheDocument();
     const links = screen.getAllByRole("link", { name: "Website" });
     expect(links).toHaveLength(1);
@@ -402,7 +418,12 @@ describe("App — Multi-Leg Dashboard, Hotels, Alerts & Explainer", () => {
         disrupted: true,
         disruptionReason: "LEG2_CANCELLED",
         riskScore: null,
-        fog: "dense"
+        fog: "dense",
+        historicalContext: {
+          available: true,
+          leg1: { available: true, matchLevel: "train", count: 50, confidence: "HIGH", medianMin: 18, p90Min: 60, onTimeRate: 0.45 }
+        },
+        priorBlend: { leg1Weight: 0.2, leg2Weight: 0 }
       },
       snapshots: [],
       alerts: [],
@@ -416,5 +437,6 @@ describe("App — Multi-Leg Dashboard, Hotels, Alerts & Explainer", () => {
     expect(within(banner).getByText("DISRUPTED")).toBeInTheDocument();
     expect(screen.getByText(/Demo — not live/i)).toBeInTheDocument();
     expect(screen.getByText(/Backup Exp/)).toBeInTheDocument();
+    expect(screen.getByTestId("blend-leg1")).toHaveTextContent("Blended: 80% live / 20% historical prior");
   });
 });

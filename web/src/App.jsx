@@ -41,6 +41,7 @@ import {
 } from "./auth";
 import JourneyMap from "./JourneyMap";
 import {
+  classifyDataFreshness,
   computeJourneyGap,
   dedupeUncertaintyReasons,
   fmtCachedTime,
@@ -54,6 +55,7 @@ import {
   formatTrainDataStatus,
   formatUncertaintyReason,
   getSafeHttpUrl,
+  getSafeTelHref,
   getTransferPlatformChanges,
   isDemoOption,
   isSimulatedTrip,
@@ -91,13 +93,16 @@ export default function App() {
   const [stations, setStations] = useState({});
 
   // Live Passenger Guided Flow state
-  const [train1No, setTrain1No] = useState("12424");
+  const [journeyDate, setJourneyDate] = useState(() =>
+    new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" })
+  );
+  const [train1No, setTrain1No] = useState("");
   const [train1Data, setTrain1Data] = useState(null);
   const [loadingT1, setLoadingT1] = useState(false);
   const [boardingStn, setBoardingStn] = useState("");
   const [interchangeStn, setInterchangeStn] = useState("");
 
-  const [train2No, setTrain2No] = useState("12310");
+  const [train2No, setTrain2No] = useState("");
   const [train2Data, setTrain2Data] = useState(null);
   const [loadingT2, setLoadingT2] = useState(false);
   const [destStn, setDestStn] = useState("");
@@ -238,9 +243,7 @@ export default function App() {
       const list = res.halts || [];
       if (list.length >= 2) {
         const defaultBoard = list[0].code;
-        // Prefer PRYJ or CNB if present on the route, otherwise middle halt
-        const preferred = list.find((h, i) => i > 0 && (h.code === "PRYJ" || h.code === "CNB"));
-        const defaultInter = preferred ? preferred.code : list[Math.min(list.length - 1, Math.max(1, Math.floor(list.length / 2)))].code;
+        const defaultInter = list[Math.min(list.length - 1, Math.max(1, Math.floor(list.length / 2)))].code;
         setBoardingStn(defaultBoard);
         setInterchangeStn(defaultInter);
       }
@@ -346,7 +349,7 @@ export default function App() {
     setExplanation(null);
     setAutoPlay(false);
     try {
-      const baseDate = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+      const baseDate = journeyDate || new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
       const leg1Payload = {
         train: train1Data.number || train1No.trim(),
         boardingStn,
@@ -815,23 +818,48 @@ export default function App() {
               {error}
             </div>
           )}
-          {savedTrips.filter((st) => st.status === "ACTIVE").length > 0 && (
+          {savedTrips.length > 0 && (
             <section className="step-card" style={{ marginBottom: 14 }}>
-              <h3 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>Your Active Journeys</h3>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                {savedTrips
-                  .filter((st) => st.status === "ACTIVE")
-                  .map((st) => (
-                    <button
-                      type="button"
-                      key={st.tripId}
-                      className="btn btn-outline btn-sm"
-                      onClick={() => setTripId(st.tripId)}
-                    >
-                      {st.leg1?.train} → {st.transferStn} → {st.leg2?.train} ({st.state || "UNKNOWN"})
-                    </button>
-                  ))}
-              </div>
+              {savedTrips.filter((st) => st.status === "ACTIVE").length > 0 && (
+                <>
+                  <h3 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>Your Active Journeys</h3>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {savedTrips
+                      .filter((st) => st.status === "ACTIVE")
+                      .map((st) => (
+                        <button
+                          type="button"
+                          key={st.tripId}
+                          className="btn btn-outline btn-sm"
+                          onClick={() => setTripId(st.tripId)}
+                        >
+                          {st.leg1?.train} → {st.transferStn} → {st.leg2?.train} ({st.state || "UNKNOWN"})
+                        </button>
+                      ))}
+                  </div>
+                </>
+              )}
+              {savedTrips.filter((st) => st.status !== "ACTIVE").length > 0 && (
+                <details style={{ marginTop: savedTrips.some((st) => st.status === "ACTIVE") ? 10 : 0 }}>
+                  <summary className="muted" style={{ fontSize: "0.8rem", cursor: "pointer" }}>
+                    Past / Ended Journeys ({savedTrips.filter((st) => st.status !== "ACTIVE").length})
+                  </summary>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                    {savedTrips
+                      .filter((st) => st.status !== "ACTIVE")
+                      .map((st) => (
+                        <button
+                          type="button"
+                          key={st.tripId}
+                          className="btn btn-outline btn-sm"
+                          onClick={() => setTripId(st.tripId)}
+                        >
+                          {st.leg1?.train} → {st.transferStn} → {st.leg2?.train} ({st.status})
+                        </button>
+                      ))}
+                  </div>
+                </details>
+              )}
             </section>
           )}
           {mode === "live" ? (
@@ -846,6 +874,15 @@ export default function App() {
                 </div>
 
                 <div className="inline-input">
+                  <label style={{ flex: "0 1 170px" }}>
+                    Journey Date (IST)
+                    <input
+                      type="date"
+                      value={journeyDate}
+                      onChange={(e) => setJourneyDate(e.target.value)}
+                      required
+                    />
+                  </label>
                   <label style={{ flex: "1 1 200px" }}>
                     Train 1 Number
                     <input
@@ -1197,7 +1234,7 @@ export default function App() {
             /* CLEAN DEMO SIMULATOR MODE (for 3-min hackathon video) */
             <section className="card">
               <h2>
-                <FastForward size={18} color="#FF9900" /> Hackathon Demo Simulator (Fast-Forward Replay)
+                <FastForward size={18} color="#FF9900" /> Demo Simulator (Simulated Replay — Not Live)
               </h2>
               <p className="muted" style={{ marginTop: 0 }}>
                 Replay a 3.5-hour winter fog disruption in 30 seconds without waiting for real trains.
@@ -1317,6 +1354,7 @@ export default function App() {
             {(() => {
               const rawScore = activeTrip.riskScore ?? activeTrip.lastP;
               const isDisrupted = activeTrip.state === "DISRUPTED";
+              const freshness = classifyDataFreshness(trip, activeTrip);
               const scoreRange =
                 Array.isArray(activeTrip.riskScoreRange) && activeTrip.riskScoreRange.length === 2
                   ? `${Math.round(Number(activeTrip.riskScoreRange[0]) * 100)}–${Math.round(Number(activeTrip.riskScoreRange[1]) * 100)}%`
@@ -1324,10 +1362,10 @@ export default function App() {
               return (
                 <div className={`risk-banner risk-${activeTrip.state || "UNKNOWN"}`} role="status" aria-live="polite" style={{ padding: "14px 16px", marginBottom: 12 }}>
                   <div style={{ width: "100%" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <span className="risk-state">{stateMeta?.label || activeTrip.state}</span>
-                      <span className={`badge ${isSim ? "warn" : "live"}`}>
-                        {isSim ? "Demo — not live" : trip.provider === "http" ? "Live Feed" : "Live RailRadar"}
+                      <span className={`badge ${freshness.tone}`} data-testid="data-freshness-badge">
+                        {isSim ? "Demo — not live" : freshness.label}
                       </span>
                     </div>
                     <div style={{ display: "flex", alignItems: "baseline", gap: 10, margin: "4px 0", flexWrap: "wrap" }}>
@@ -1354,12 +1392,24 @@ export default function App() {
                         Note: Connecting train status is unavailable — assumes scheduled departure.
                       </div>
                     )}
+                    {activeTransfer?.priorTransferAffected && activeTransfer?.priorTransferReason && (
+                      <div className="platform-change-banner" style={{ marginTop: 6 }} role="note">
+                        <AlertTriangle size={13} aria-hidden="true" />
+                        <span>{activeTransfer.priorTransferReason}</span>
+                      </div>
+                    )}
                     <div style={{ fontSize: "0.78rem", opacity: 0.9, marginTop: 6 }}>
                       <strong>
                         {activeTrip.leg1?.boardingStn ? `${activeTrip.leg1.boardingStn} → ` : ""}
                         {activeTrip.transferStn} → {activeTrip.destStn}
                       </strong>{" "}
                       · Gap {Math.round(Number(activeTrip.gapMin || 0))}m · Transfer ~{Math.round(Number(activeTrip.mctMin || 0))}m
+                    </div>
+                    <div style={{ fontSize: "0.72rem", opacity: 0.88, marginTop: 3 }}>
+                      Source: {freshness.providerLabel} ({freshness.code})
+                      {freshness.lastUpdated ? ` · Updated ${freshness.lastUpdated}` : ""}
+                      {activeTrip.staleMin != null ? ` · ${fmtMinutes(activeTrip.staleMin, "min old")}` : ""}
+                      {freshness.code === "UNAVAILABLE" ? " · Live status cannot currently be verified" : ""}
                     </div>
                     <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
                       <button
@@ -1454,6 +1504,28 @@ export default function App() {
                   </span>
                 )}
               </div>
+              {(() => {
+                const hl =
+                  isMultiLeg && trip.historicalContext?.perTransfer?.[safeTransferIdx]?.arriving
+                    ? trip.historicalContext.perTransfer[safeTransferIdx].arriving
+                    : trip.historicalContext?.leg1;
+                const blend = (isMultiLeg && activeTransfer?.priorBlend) || (!isMultiLeg ? trip.priorBlend : null);
+                const w1 = Number(blend?.leg1Weight || 0);
+                if (!hl?.available) return null;
+                return (
+                  <div className="muted" style={{ fontSize: "0.7rem", marginTop: 6 }} data-testid="hist-leg1">
+                    <strong>HISTORICAL prior</strong> ({hl.matchLevel}, n={hl.count}, {hl.confidence}): median{" "}
+                    {hl.medianMin != null ? `+${Math.round(Number(hl.medianMin))}m` : "N/A"} · p90{" "}
+                    {hl.p90Min != null ? `+${Math.round(Number(hl.p90Min))}m` : "N/A"}
+                    {hl.onTimeRate != null ? ` · ${Math.round(Number(hl.onTimeRate) * 100)}% on-time` : ""} (not live)
+                    {w1 > 0 && (
+                      <div style={{ marginTop: 2 }} data-testid="blend-leg1">
+                        Blended: {Math.round((1 - w1) * 100)}% live / {Math.round(w1 * 100)}% historical prior
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* TRAIN 2 CARD (click to focus map on live Train 2) */}
@@ -1528,13 +1600,44 @@ export default function App() {
                   </span>
                 )}
               </div>
+              {(() => {
+                const hl2 =
+                  isMultiLeg && trip.historicalContext?.perTransfer?.[safeTransferIdx]?.departing
+                    ? trip.historicalContext.perTransfer[safeTransferIdx].departing
+                    : trip.historicalContext?.leg2;
+                const blend2 = (isMultiLeg && activeTransfer?.priorBlend) || (!isMultiLeg ? trip.priorBlend : null);
+                const w2 = Number(blend2?.leg2Weight || 0);
+                if (!hl2?.available) return null;
+                return (
+                  <div className="muted" style={{ fontSize: "0.7rem", marginTop: 6 }} data-testid="hist-leg2">
+                    <strong>HISTORICAL prior</strong> ({hl2.matchLevel}, n={hl2.count}, {hl2.confidence}): median{" "}
+                    {hl2.medianMin != null ? `+${Math.round(Number(hl2.medianMin))}m` : "N/A"} · p90{" "}
+                    {hl2.p90Min != null ? `+${Math.round(Number(hl2.p90Min))}m` : "N/A"}
+                    {hl2.onTimeRate != null ? ` · ${Math.round(Number(hl2.onTimeRate) * 100)}% on-time` : ""} (not live)
+                    {w2 > 0 && (
+                      <div style={{ marginTop: 2 }} data-testid="blend-leg2">
+                        Blended: {Math.round((1 - w2) * 100)}% live / {Math.round(w2 * 100)}% historical prior
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* BACKUP TRAINS */}
             <div className="compact-card">
               <h3>
                 <span>Backup Trains ({activeTrip.transferStn} → {activeTrip.destStn})</span>
+                {activeRec?.coverageStatus === "UNAVAILABLE" && (
+                  <span className="badge neutral">UNAVAILABLE</span>
+                )}
               </h3>
+              {(activeRec?.source || activeRec?.fetchedAt) && (
+                <div className="muted" style={{ fontSize: "0.68rem", marginBottom: 4 }}>
+                  Source: {activeRec.source || "unknown"}
+                  {activeRec.fetchedAt ? ` · Checked ${fmtCachedTime(activeRec.fetchedAt)}` : ""} · Seat availability & booking not verified
+                </div>
+              )}
               {activeRec?.warnings?.length > 0 && (
                 <div className="muted" style={{ fontSize: "0.72rem", marginBottom: 6 }}>
                   {activeRec.warnings.map((w, i) => (
@@ -1554,13 +1657,22 @@ export default function App() {
                           {opt.depLabel} · {opt.train} {opt.name}
                         </div>
                         <div className="muted" style={{ fontSize: "0.74rem" }}>
-                          {opt.arrLabel ? `Arr ${opt.arrLabel} · ` : ""}
+                          {opt.statusVerified && opt.estimatedArrLabel
+                            ? `Est. Arr ${opt.estimatedArrLabel} · `
+                            : opt.estimatedArrLabel || opt.arrLabel
+                              ? `Sched. Arr ${opt.estimatedArrLabel || opt.arrLabel} · `
+                              : ""}
                           {demo
                             ? "Demo timetable — not live"
                             : opt.source === "railradar-live"
                               ? "RailRadar schedule"
                               : opt.kind || "Timetable"}
                         </div>
+                        {opt.whyRecommended && (
+                          <div className="muted" style={{ fontSize: "0.69rem", marginTop: 2 }}>
+                            {opt.whyRecommended}
+                          </div>
+                        )}
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
                           {demo && <span className="badge warn">Demo</span>}
                           <span className={`badge ${ver.tone}`}>{ver.label}</span>
@@ -1607,6 +1719,7 @@ export default function App() {
                   {hotelsData.status === "OK" && hotelsData.hotels?.length > 0 ? (
                     hotelsData.hotels.map((h) => {
                       const safeUrl = getSafeHttpUrl(h.website);
+                      const safeTel = getSafeTelHref(h.phone);
                       return (
                         <div key={h.id} className="hotel-item">
                           <div style={{ flex: 1, minWidth: 0 }}>
@@ -1615,16 +1728,28 @@ export default function App() {
                               {String(h.category || "lodging").replace("_", " ")}
                               {h.address ? ` · ${h.address}` : ""}
                             </div>
-                            {safeUrl && (
-                              <a
-                                href={safeUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                style={{ fontSize: "0.72rem", color: "#0B57D0" }}
-                              >
-                                Website
-                              </a>
-                            )}
+                            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 2 }}>
+                              {safeUrl && (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{ fontSize: "0.72rem", color: "#0B57D0" }}
+                                >
+                                  Website
+                                </a>
+                              )}
+                              {safeTel && (
+                                <a href={safeTel} style={{ fontSize: "0.72rem", color: "#0B57D0" }}>
+                                  {h.phone}
+                                </a>
+                              )}
+                              {h.lat != null && h.lon != null && (
+                                <span className="muted" style={{ fontSize: "0.68rem" }}>
+                                  {Number(h.lat).toFixed(4)}, {Number(h.lon).toFixed(4)}
+                                </span>
+                              )}
+                            </div>
                           </div>
                           <span className="badge">{h.distanceM} m</span>
                         </div>
@@ -1745,6 +1870,7 @@ export default function App() {
               trip={activeTrip}
               stations={stations}
               options={options}
+              hotels={hotelsData?.hotels || []}
               isSim={isSim}
               focusTarget={focusTarget}
               focusSeq={focusSeq}

@@ -45,6 +45,8 @@ flowchart LR
 | `src/common/hotels.py` | On-demand OSM Overpass lookup (server-resolved coordinates only, never arbitrary client lat/lon; explicit non-verified availability disclaimer). |
 | `src/common/prospective.py` | Immutable prediction snapshot builder and deduplication helper for future predictive validation. |
 | `src/common/sns_filters.py` | Per-email SNS subscription management and `tripId` `FilterPolicy` pruning. |
+| `src/common/historical_priors.py` | Lazy-loaded, fail-safe runtime lookup for `src/data/historical_priors.json` (hierarchical empirical-Bayes priors fit strictly on `train` split). |
+| `src/common/http_retry.py` | Shared bounded HTTP retry with exponential backoff (`429`/`5xx`/`URLError`/`TimeoutError` only; honors `Retry-After`; never retries `400`/`401`/`403`/`404`). |
 | `src/common/observability.py` | Structured JSON logging, recursive + regex secret/PII redaction, CloudWatch EMF metric emission (low-cardinality allowlist, fail-safe). |
 | `src/common/explainer.py` / `messages.py` | Grounded passenger-facing explanations and SNS alert email templates. |
 
@@ -97,4 +99,5 @@ flowchart LR
 - [Phase 6D Prospective Validation](phase-6d-prospective-validation.md)
 - [Phase 6E.1 CloudWatch Monitoring](phase-6e-cloudwatch-monitoring.md)
 - [Phase 6E.5 Security, Performance & Reliability Audit](phase-6e-security-performance-audit.md)
+- [Real-World Readiness Report & Capability Matrix](real-world-readiness-report.md)
 - [Operations, Deployment & Runbook](operations-and-runbook.md)

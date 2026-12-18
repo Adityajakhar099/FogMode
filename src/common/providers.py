@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 from math import isfinite
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from common.fogmode_risk import normalize_train_status
+from common.http_retry import urlopen_with_retry
+from common.observability import categorize_error, emit_metrics, log_event
 
 
 def _reject_non_finite_constant(val: str) -> Any:
@@ -145,10 +148,18 @@ class HttpProvider(StatusProvider):
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(url, headers=headers)
+        t0 = time.monotonic()
+        attempts = 1
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_constant)
+            raw_bytes, attempts = urlopen_with_retry(req, timeout_s=self.timeout_s, max_retries=1)
+            data = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite_constant)
+            dur_ms = (time.monotonic() - t0) * 1000.0
             if not isinstance(data, dict):
+                emit_metrics(
+                    {"ProviderRequestFailure": 1, "ProviderLatency": dur_ms},
+                    dimensions={"Provider": "http"},
+                    units={"ProviderRequestFailure": "Count", "ProviderLatency": "Milliseconds"},
+                )
                 return None
             delay = _finite_float(data["delay_min"], "delay_min") if data.get("delay_min") is not None else None
             run_left = _finite_float(data["run_left_min"], "run_left_min") if data.get("run_left_min") is not None else None
@@ -169,8 +180,28 @@ class HttpProvider(StatusProvider):
                 rep["terminated_before_transfer"] = bool(data["terminated_before_transfer"])
             if data.get("platform") is not None:
                 rep["platform"] = data["platform"]
+            emit_metrics(
+                {"ProviderRequestSuccess": 1, "ProviderLatency": dur_ms},
+                dimensions={"Provider": "http"},
+                units={"ProviderRequestSuccess": "Count", "ProviderLatency": "Milliseconds"},
+            )
             return rep
-        except Exception:
+        except Exception as exc:
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            emit_metrics(
+                {"ProviderRequestFailure": 1, "ProviderLatency": dur_ms},
+                dimensions={"Provider": "http"},
+                units={"ProviderRequestFailure": "Count", "ProviderLatency": "Milliseconds"},
+            )
+            log_event(
+                severity="WARN",
+                service="fogmode-common",
+                operation="http_provider_fetch",
+                outcome="failure",
+                error_category=categorize_error(exc),
+                duration_ms=dur_ms,
+                fields={"errorType": type(exc).__name__, "attempts": getattr(exc, "_http_attempts", attempts)},
+            )
             # Degrade gracefully: staleness widens sigma instead of crashing
             return None
 

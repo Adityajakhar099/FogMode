@@ -210,11 +210,12 @@ def test_corridor_fog_reports_partial_station_coverage():
 
     def _side(*a, **k):
         calls["n"] += 1
-        if calls["n"] < 3:
+        # With max_retries=1 (2 attempts/station), fail the first 2 stations (calls 1..4) and succeed on station 3.
+        if calls["n"] <= 4:
             raise OSError("timeout")
         return _mock_urlopen(full_clear)
 
-    with patch("urllib.request.urlopen", side_effect=_side):
+    with patch("common.http_retry.time.sleep"), patch("urllib.request.urlopen", side_effect=_side):
         cg = get_corridor_fog("CNB", now_ist=datetime(2026, 12, 17, 14, 0, tzinfo=IST))
     assert cg["stationsRequested"] == 3
     assert cg["stationsMatched"] == 1

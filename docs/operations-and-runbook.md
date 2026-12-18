@@ -20,7 +20,7 @@
 | --- | --- | --- | --- |
 | **RailRadar** | Train schedules, live running status, trains-between-stations alternatives | SSM Parameter Store `/fogmode/railradar_api_key` (or env `RAILRADAR_API_KEY`) | Third-party feed; cached in memory; backup candidate live status is not fetched per option (labeled unverified). |
 | **Open-Meteo** | Hourly visibility forecast (next 6 IST hours, route-specific) | No API key required | Forecast, not runway/station sensor. Partial windows emit `isPartial: true` and `coverageWarning`. |
-| **OSM Overpass** | Nearby lodging locations (`GET /hotels/{station}`) | No API key required | **Locations only.** Live room availability, prices, and booking status are **not** verified. |
+| **OSM Overpass** | Nearby lodging locations (`GET /hotels/{station}`) | No API key (`OVERPASS_URLS` comma-separated mirror list or `OVERPASS_URL` override) | **Locations only.** Default failover: `overpass-api.de`, `overpass.private.coffee`, `maps.vk.com` (`5s` per mirror, `14s` total budget, exact-equality query, 6h cache). Whitelist-only mirrors (e.g. `overpass.openstreetmap.fr`) are excluded by default. Live room availability, prices, and booking status are **not** verified. |
 | **Demo Simulator & CSV** | Fast-forward replay scenarios (`src/data/scenarios/`) & `timetable_demo.csv` | Bundled | Explicitly labeled `Demo — not live` / `isDemo: true`. Never treated as real-world validation. |
 | **Historical Parquet** | Offline validation (`pjay-in/indian-railways-delays`, config `2026-10-10_`, CC BY 4.0) | Offline dev only (`tools/historical_validation/`) | Excluded from Lambda bundle and git. See [phase-6d-14-day-analysis.md](phase-6d-14-day-analysis.md). |
 
@@ -66,6 +66,9 @@ All local tests run offline against mocked AWS/external services and require **z
 ```powershell
 # Python full test suite (pytest via Python 3.12 venv)
 .\.venv\Scripts\python.exe -m pytest -q
+
+# Optional live external provider tests (requires network; RailRadar also requires RAILRADAR_API_KEY)
+$env:FOGMODE_RUN_LIVE_TESTS = "1"; .\.venv\Scripts\python.exe -m pytest -m live -v
 
 # Python bytecode compilation (all .py under src, tests, tools)
 $files = Get-ChildItem -Path src,tests,tools -Filter *.py -Recurse | Where-Object { $_.FullName -notmatch '__pycache__' } | ForEach-Object { $_.FullName }

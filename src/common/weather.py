@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from common.fogmode_risk import classify_visibility_m
+from common.http_retry import urlopen_with_retry
 from common.observability import categorize_error, emit_metrics, log_event
 
 STATIONS_PATH = Path(__file__).resolve().parents[1] / "data" / "stations.json"
@@ -112,8 +113,8 @@ def fetch_station_visibility(
         )
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_constant)
+        raw_bytes, _ = urlopen_with_retry(req, timeout_s=timeout_s, max_retries=1)
+        data = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite_constant)
         if not isinstance(data, dict):
             _fail("upstream_error", "invalid_payload")
             return None

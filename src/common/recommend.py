@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import asdict, dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from math import ceil, isfinite
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -41,6 +41,7 @@ MAX_DDB_PAGES = 50
 DEFAULT_RANK_WEIGHTS: Dict[str, float] = {
     "wait_min": 1.0,
     "delay_min": 0.5,
+    "duration_min": 0.25,
     "tight_margin": 30.0,
     "intermediate_stop": 25.0,
     "unspecified_dest": 50.0,
@@ -79,6 +80,35 @@ def _parse_stops(raw: Any) -> List[str]:
     if isinstance(raw, Iterable):
         return [str(s).strip().upper() for s in raw if str(s).strip()]
     return []
+
+
+def _build_why_recommended(
+    dest_match: str,
+    destination: Optional[str],
+    wait_min: int,
+    margin_status: str,
+    margin_over_rec: float,
+    status_verified: bool,
+    is_demo: bool,
+    duration_min: Optional[float] = None,
+) -> str:
+    parts: List[str] = []
+    if dest_match == "EXACT" and destination:
+        parts.append(f"Direct to {destination}")
+    elif dest_match == "INTERMEDIATE_STOP" and destination:
+        parts.append(f"Stops at {destination}")
+    parts.append(f"~{wait_min}m wait")
+    if duration_min is not None and isfinite(duration_min) and duration_min > 0:
+        parts.append(f"~{round(duration_min / 60.0, 1)}h journey")
+    ms = str(margin_status or "").upper()
+    if ms == "COMFORTABLE":
+        parts.append(f"comfortable margin (+{round(margin_over_rec)}m above recommended)")
+    elif ms == "TIGHT":
+        parts.append("tight margin over MCT")
+    parts.append("live status verified" if status_verified else "scheduled only (status unverified)")
+    if is_demo:
+        parts.append("demo timetable")
+    return " · ".join(parts)
 
 
 def _match_destination(row_dest: Optional[str], stops: Sequence[str], target_dest: Optional[str]) -> Optional[str]:
@@ -139,7 +169,7 @@ def _normalize_timetable_row(raw: Any, station: str) -> Optional[Dict[str, Any]]
     if dep_int < 0 or dep_int >= 1440:
         return None
 
-    return {
+    out_row: Dict[str, Any] = {
         "station": station,
         "depMin": dep_int,
         "train": train,
@@ -148,6 +178,18 @@ def _normalize_timetable_row(raw: Any, station: str) -> Optional[Dict[str, Any]]
         "stops": _parse_stops(raw.get("stops")),
         "isDemo": bool(raw.get("isDemo", False)),
     }
+    raw_dur = raw.get("durationMin")
+    if raw_dur is not None and not isinstance(raw_dur, bool):
+        try:
+            df = float(raw_dur)
+            if isfinite(df) and df >= 0.0:
+                out_row["durationMin"] = int(df) if df == int(df) else round(df, 1)
+        except (TypeError, ValueError):
+            pass
+    raw_arr = str(raw.get("arrLabel") or "").strip()
+    if raw_arr:
+        out_row["arrLabel"] = raw_arr
+    return out_row
 
 
 def _load_csv_rows(station: str, csv_path: Optional[Path] = None) -> Tuple[List[Dict[str, Any]], int, bool]:
@@ -235,6 +277,9 @@ class RecommendationResult:
     emptyReason: Optional[str] = None
     explanation: str = ""
     warnings: List[str] = field(default_factory=list)
+    fetchedAt: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    bookabilityVerified: bool = False
+    seatAvailabilityVerified: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -584,7 +629,9 @@ def _evaluate_candidates(
                 advisory = "Scheduled timetable only; live status unverified — confirm officially."
 
             pos_delay = est_delay if (est_delay is not None and est_delay > 0.0) else 0.0
-            rank_score = wait_min * weights["wait_min"] + pos_delay * weights["delay_min"]
+            row_dur = r.get("durationMin")
+            dur_penalty = float(row_dur) * weights["duration_min"] if (row_dur is not None and float(row_dur) > 0.0) else 0.0
+            rank_score = wait_min * weights["wait_min"] + pos_delay * weights["delay_min"] + dur_penalty
             if margin_status == "TIGHT":
                 rank_score += weights["tight_margin"]
             if r["_match"] == "INTERMEDIATE_STOP":
@@ -636,6 +683,13 @@ def _evaluate_candidates(
                 "advisory": advisory,
                 "source": source,
                 "kind": "demo-timetable" if row_is_demo else "timetable",
+                "whyRecommended": _build_why_recommended(
+                    r["_match"], r["destination"], wait_min, margin_status, margin_over_rec, status_verified, row_is_demo, row_dur
+                ),
+                "durationMin": row_dur,
+                "arrLabel": r.get("arrLabel"),
+                "bookabilityVerified": False,
+                "seatAvailabilityVerified": False,
             }
 
             sort_key = (
@@ -796,6 +850,23 @@ def normalize_and_recommend_rows(
         key = (str(opt.get("train", "")), int(opt.get("depMin", -1)))
         if key in extras_by_key:
             opt.update(extras_by_key[key])
+        arr_lbl = str(opt.get("arrLabel") or "").strip()
+        if not opt.get("estimatedArrLabel") and opt.get("durationMin") is not None:
+            try:
+                tot = int(opt.get("effectiveDepMin", opt.get("depMin", 0))) + int(round(float(opt["durationMin"])))
+                opt["estimatedArrLabel"] = _fmt_time(tot % 1440, tot // 1440)
+            except (TypeError, ValueError):
+                pass
+        elif arr_lbl and ":" in arr_lbl and opt.get("statusVerified") and opt.get("estimatedDelayMin") is not None:
+            try:
+                ah, am = arr_lbl.split(":")[:2]
+                arr_mod = int(ah) * 60 + int(am)
+                dep_mod = int(opt.get("depMin", 0))
+                day_off = int(opt.get("dayOffset", 0)) + (1 if arr_mod < dep_mod else 0)
+                est_arr_min = day_off * 1440 + arr_mod + int(round(float(opt["estimatedDelayMin"])))
+                opt["estimatedArrLabel"] = _fmt_time(est_arr_min % 1440, est_arr_min // 1440)
+            except (TypeError, ValueError):
+                pass
         if kind_override:
             opt["kind"] = kind_override
         if include_legacy_flags:
@@ -868,6 +939,7 @@ def recommend_services(
     feeder_eta_uncertain: bool = False,
     csv_path: Optional[Path] = None,
     rank_weights: Optional[Dict[str, float]] = None,
+    allow_demo_fallback: bool = True,
 ) -> RecommendationResult:
     """Query DynamoDB timetable (falling back to curated demo CSV if empty) and return `RecommendationResult`."""
     _validate_rank_weights(rank_weights)
@@ -893,6 +965,24 @@ def recommend_services(
             feeder_eta_uncertain=feeder_eta_uncertain,
             pre_malformed_count=ddb_malformed,
             rank_weights=rank_weights,
+        )
+
+    if not allow_demo_fallback:
+        return RecommendationResult(
+            station=stn,
+            destination=_norm_stn(destination),
+            coverageStatus="UNAVAILABLE",
+            source="dynamodb-timetable",
+            isDemoTimetable=False,
+            timetableFallbackUsed=False,
+            timetableError=err,
+            emptyReason="no_verified_timetable",
+            explanation=(
+                f"No verified backup timetable is currently available from {stn}. "
+                "Please check official IRCTC/NTES schedules."
+            ),
+            warnings=["No verified timetable records found; static demo timetable is suppressed for live journeys."],
+            options=[],
         )
 
     csv_rows, csv_malformed, _ = _load_csv_rows(stn, csv_path=csv_path)

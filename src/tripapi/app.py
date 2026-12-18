@@ -454,8 +454,13 @@ def _create_trip(
         }
         extra_legs_spec = [dict(x) for x in raw_legs_in[2:]]
 
-    transfer_stn = str(body.get("transferStn", "CNB")).strip().upper()
-    dest_stn = str(body.get("destStn", "PRYJ")).strip().upper()
+    provider = str(body.get("provider", "sim")).strip().lower()
+    if provider not in ("sim", "http", "railradar"):
+        return _resp(400, {"error": "provider must be 'sim', 'http', or 'railradar'."})
+    is_sim = provider == "sim"
+
+    transfer_stn = str(body.get("transferStn", "CNB" if is_sim else "")).strip().upper()
+    dest_stn = str(body.get("destStn", "PRYJ" if is_sim else "")).strip().upper()
     if not transfer_stn or not dest_stn:
         return _resp(400, {"error": "transferStn and destStn must be non-empty station codes."})
     if transfer_stn == dest_stn:
@@ -470,14 +475,10 @@ def _create_trip(
     leg1 = raw_leg1 or {}
     leg2 = raw_leg2 or {}
 
-    leg1_train = str(leg1.get("train", "12424")).strip()
-    leg2_train = str(leg2.get("train", "12418")).strip()
+    leg1_train = str(leg1.get("train", "12424" if is_sim else "")).strip()
+    leg2_train = str(leg2.get("train", "12418" if is_sim else "")).strip()
     if not leg1_train or not leg2_train:
         return _resp(400, {"error": "leg1.train and leg2.train must be non-empty."})
-
-    provider = str(body.get("provider", "sim")).strip().lower()
-    if provider not in ("sim", "http", "railradar"):
-        return _resp(400, {"error": "provider must be 'sim', 'http', or 'railradar'."})
 
     if extra_legs_spec:
         pre_err = _prevalidate_extra_legs(
@@ -926,7 +927,12 @@ def _create_trip(
                 "RetryPolicy": {"MaximumRetryAttempts": 2},
             },
         )
-    except ClientError as exc:
+    except Exception as exc:
+        code = (
+            exc.response.get("Error", {}).get("Code", type(exc).__name__)
+            if isinstance(exc, ClientError)
+            else type(exc).__name__
+        )
         emit_metrics({"SchedulerOperationFailure": 1}, dimensions={"Service": "fogmode-tripapi"})
         log_event(
             severity="ERROR",
@@ -934,13 +940,25 @@ def _create_trip(
             operation="scheduler_create",
             outcome="failure",
             error_category=categorize_error(exc),
-            fields={"tripId": trip_id, "errorCode": exc.response.get("Error", {}).get("Code", "ClientError")},
+            fields={"tripId": trip_id, "errorCode": code},
         )
+        # Prevent orphaned ACTIVE trip (which would have no heartbeat and consume user quota).
+        try:
+            TRIPS.update_item(
+                Key={"tripId": trip_id},
+                UpdateExpression="SET #s = :s, #e = :e",
+                ExpressionAttributeNames={"#s": "status", "#e": "scheduleError"},
+                ExpressionAttributeValues={":s": "FAILED_TO_SCHEDULE", ":e": code},
+            )
+        except Exception:
+            pass
         raise
 
     sub_status = "none"
     if email:
         sub_status = _ensure_email_subscription(email, trip_id)
+        if sub_status == "error":
+            emit_metrics({"SnsSubscriptionFailure": 1}, dimensions={"Service": "fogmode-tripapi"})
 
     # Run initial evaluation immediately so the UI gets its first risk number right away
     first_eval = _invoke_evaluator(trip_id, trigger="creation")
@@ -1001,8 +1019,13 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
         )
     cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(float(mu), float(sd))
     uncertain = str(t.get("uncertaintyLevel", "")) in ("HIGH", "INSUFFICIENT_DATA")
-    if str(t.get("provider", "sim")) == "railradar" and dest:
-        from common.railradar import is_trains_between_cached, recommend_trains_between
+    prov_name = str(t.get("provider", "sim")).strip().lower()
+    if prov_name == "railradar" and dest:
+        from common.railradar import get_cached_live_train, is_trains_between_cached, recommend_trains_between
+
+        def _cached_backup_status(train_no: str, dep_date: Optional[str], station: str) -> Optional[Dict[str, Any]]:
+            # Zero extra RailRadar API quota: only reuse live payloads already warm in cache.
+            return get_cached_live_train(train_no, dep_date, station, leg="leg2")
 
         if not is_trains_between_cached(stn, dest) and not _check_railradar_rate_limit(user_id):
             fallback = recommend_services(
@@ -1014,9 +1037,10 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
                 exclude_train=str(t["leg2"]["train"]),
                 base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
                 feeder_eta_uncertain=uncertain,
+                allow_demo_fallback=False,
             )
             fallback.warnings = list(fallback.warnings) + [
-                "Live backup-train lookup was temporarily rate-limited; showing fallback timetable data if available."
+                "Live backup-train lookup was temporarily rate-limited; static demo trains are not shown for live journeys."
             ]
             return fallback
 
@@ -1028,10 +1052,25 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
             exclude_train=str(t["leg2"]["train"]),
             k=3,
             base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
+            status_lookup=_cached_backup_status,
             feeder_eta_uncertain=uncertain,
         )
         if live_res.options:
             return live_res
+        fallback = recommend_services(
+            TIMETABLE,
+            stn,
+            cautious_arr,
+            float(t["mctMin"]),
+            destination=dest,
+            exclude_train=str(t["leg2"]["train"]),
+            base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
+            feeder_eta_uncertain=uncertain,
+            allow_demo_fallback=False,
+        )
+        if fallback.options:
+            return fallback
+        return live_res
     return recommend_services(
         TIMETABLE,
         stn,
@@ -1041,6 +1080,7 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
         exclude_train=str(t["leg2"]["train"]),
         base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
         feeder_eta_uncertain=uncertain,
+        allow_demo_fallback=(prov_name == "sim"),
     )
 
 
@@ -1264,7 +1304,9 @@ def _delete_trip(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
                 fields={"tripId": trip_id, "errorCode": code},
             )
     if existing.get("email"):
-        remove_trip_from_email_subscription(sns, ALERT_TOPIC_ARN, str(existing["email"]), trip_id)
+        rm_status = remove_trip_from_email_subscription(sns, ALERT_TOPIC_ARN, str(existing["email"]), trip_id)
+        if rm_status == "error":
+            emit_metrics({"SnsCleanupFailure": 1}, dimensions={"Service": "fogmode-tripapi"})
     return _resp(200, {"tripId": trip_id, "status": "ENDED"})
 
 
@@ -1385,7 +1427,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             body = {}
 
         if method == "GET" and path.startswith("/weather/"):
-            stn = str(path_params.get("station", "CNB")).strip().upper()
+            stn = str(path_params.get("station", "")).strip().upper()
             if not _STATION_RE.fullmatch(stn):
                 return _resp(400, {"error": "Valid station code is required (2-10 alphanumeric characters)."})
             return _resp(200, get_corridor_fog(stn, enable_live=True))

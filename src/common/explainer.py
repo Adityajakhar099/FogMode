@@ -73,7 +73,11 @@ def _deterministic_explain(
                 "onward timetable options from the transfer station are withheld."
             )
         else:
-            answer = f"No curated later departures were found from {stn} in the demo timetable."
+            prov = str(trip.get("provider", "sim")).strip().lower()
+            if prov == "sim":
+                answer = f"No curated later departures were found from {stn} in the demo timetable."
+            else:
+                answer = f"No verified later departures were found from {stn}. Check official IRCTC/NTES schedules."
     elif "time" in q or "transfer" in q or "buffer" in q:
         answer = (
             f"Your scheduled gap at {stn} is {gap} min and your platform-change allowance is {mct} min, "
@@ -159,6 +163,20 @@ def _deterministic_explain(
         bullets.append(f"Uncertainty level: {uncertainty}")
     if trip.get("lastAlertWhy"):
         bullets.append(f"Latest alert trigger: {trip['lastAlertWhy']}")
+
+    hist = trip.get("historicalContext")
+    if isinstance(hist, dict) and hist.get("available"):
+        hl1 = hist.get("leg1") if isinstance(hist.get("leg1"), dict) else {}
+        if hl1.get("available"):
+            otr = f", {round(float(hl1['onTimeRate']) * 100)}% on-time" if hl1.get("onTimeRate") is not None else ""
+            h_line = (
+                f"Historical prior (HISTORICAL, separate from live status — {hl1.get('matchLevel')}, "
+                f"n={hl1.get('count')}, {hl1.get('confidence')} confidence): "
+                f"median +{hl1.get('medianMin')} min, p90 +{hl1.get('p90Min')} min{otr}."
+            )
+            bullets.append(h_line)
+            if mu is None:
+                answer = f"{answer} For reference only (not live): {h_line}"
 
     return {
         "answer": answer,

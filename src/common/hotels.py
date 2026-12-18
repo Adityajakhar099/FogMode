@@ -10,17 +10,29 @@ import os
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from math import asin, cos, isfinite, radians, sin, sqrt
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from common.http_retry import urlopen_with_retry
+from common.observability import categorize_error, emit_metrics, log_event
 
 DEFAULT_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+# Open, non-whitelisted, public global Overpass instances documented on the OSM Wiki.
+# (Do NOT add whitelist-only mirrors like overpass.openstreetmap.fr unless approved.)
+DEFAULT_OVERPASS_URLS: Tuple[str, ...] = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.vk.com/osm/tools/overpass/api/interpreter",
+)
 CACHE_TTL_S = 21600.0  # 6 hours (respects Overpass Fair Use Policy)
 DEFAULT_RADIUS_M = 1500
 MIN_RADIUS_M = 200
 MAX_RADIUS_M = 3000
 DEFAULT_LIMIT = 6
 MAX_LIMIT = 10
-REQUEST_TIMEOUT_S = 8.0
+REQUEST_TIMEOUT_S = 5.0
+TOTAL_BUDGET_S = 14.0
 
 DISCLAIMER = "Locations only. Live room availability, prices and booking status are not verified."
 ATTRIBUTION = "© OpenStreetMap contributors"
@@ -80,6 +92,51 @@ def _format_address(tags: Dict[str, Any]) -> Optional[str]:
     return full or None
 
 
+def _resolve_overpass_urls(explicit: Optional[Sequence[str]] = None) -> List[str]:
+    """Return an ordered, validated list of Overpass endpoint URLs (server config only)."""
+    raw_list: List[str] = []
+    if explicit is not None:
+        raw_list = [str(u) for u in explicit]
+    else:
+        multi = os.environ.get("OVERPASS_URLS", "").strip()
+        if multi:
+            raw_list = multi.split(",")
+        else:
+            single = os.environ.get("OVERPASS_URL", "").strip()
+            if single:
+                raw_list = [single]
+            else:
+                raw_list = list(DEFAULT_OVERPASS_URLS)
+    clean: List[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        u = _sanitize_http_url(item)
+        if u and u not in seen:
+            seen.add(u)
+            clean.append(u)
+    return clean if clean else [DEFAULT_OVERPASS_URL]
+
+
+def _host_label(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).hostname or "overpass"
+    except ValueError:
+        return "overpass"
+
+
+def _build_overpass_query(lat_f: float, lon_f: float, rad: int, timeout_s: float) -> str:
+    """Build an exact-tag-equality Overpass QL query (no regex).
+
+    Exact equality uses direct tag-value indexes and avoids regex scanning.
+    """
+    q_timeout = max(2, min(15, int(round(timeout_s))))
+    clauses = []
+    for cat in ("hotel", "guest_house", "hostel", "motel"):
+        clauses.append(f'node["tourism"="{cat}"](around:{rad},{lat_f:.6f},{lon_f:.6f});')
+        clauses.append(f'way["tourism"="{cat}"](around:{rad},{lat_f:.6f},{lon_f:.6f});')
+    return f"[out:json][timeout:{q_timeout}];({''.join(clauses)});out center tags;"
+
+
 def _base_response(
     station: str,
     station_name: Optional[str],
@@ -87,6 +144,10 @@ def _base_response(
     radius_m: int,
     status: str,
     hotels: List[Dict[str, Any]],
+    *,
+    provider_endpoint: Optional[str] = None,
+    endpoints_tried: int = 0,
+    failure_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     return {
         "station": station,
@@ -94,12 +155,16 @@ def _base_response(
         "coordinates": coords,
         "radiusM": radius_m,
         "source": "openstreetmap-overpass",
+        "providerEndpoint": provider_endpoint,
+        "endpointsTried": endpoints_tried,
+        "failureReason": failure_reason,
         "attribution": ATTRIBUTION,
         "availabilityVerified": False,
         "bookingStatusVerified": False,
         "pricingVerified": False,
         "disclaimer": DISCLAIMER,
         "status": status,
+        "fetchedAt": datetime.now(timezone.utc).isoformat(),
         "hotels": hotels,
     }
 
@@ -112,8 +177,10 @@ def find_nearby_hotels(
     radius_m: int = DEFAULT_RADIUS_M,
     limit: int = DEFAULT_LIMIT,
     timeout_s: float = REQUEST_TIMEOUT_S,
+    urls: Optional[Sequence[str]] = None,
+    total_budget_s: float = TOTAL_BUDGET_S,
 ) -> Dict[str, Any]:
-    """Query OpenStreetMap Overpass for nearby lodging locations around `(lat, lon)`."""
+    """Query OpenStreetMap Overpass (with ordered mirror failover) for nearby lodging locations."""
     stn = str(station or "").strip().upper()
     try:
         rad = max(MIN_RADIUS_M, min(MAX_RADIUS_M, int(radius_m)))
@@ -138,33 +205,111 @@ def find_nearby_hotels(
         res["hotels"] = list(cached[1].get("hotels", []))[:lim]
         return res
 
-    query = (
-        f"[out:json][timeout:8];("
-        f'node["tourism"~"^(hotel|guest_house|hostel|motel)$"](around:{rad},{lat_f:.6f},{lon_f:.6f});'
-        f'way["tourism"~"^(hotel|guest_house|hostel|motel)$"](around:{rad},{lat_f:.6f},{lon_f:.6f});'
-        f");out center tags;"
-    )
-    url = os.environ.get("OVERPASS_URL", DEFAULT_OVERPASS_URL).strip() or DEFAULT_OVERPASS_URL
-    body = urllib.parse.urlencode({"data": query}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
-            "Accept": "application/json",
-            "User-Agent": "FogMode/1.0 (railway connection advisory; non-commercial)",
-        },
-    )
+    endpoints = _resolve_overpass_urls(urls)
+    # Retry once on transient errors when only a single endpoint is configured;
+    # with multiple endpoints, fail over immediately to avoid hammering an overloaded mirror.
+    per_endpoint_retries = 1 if len(endpoints) == 1 else 0
+    overall_start = time.monotonic()
+    deadline = overall_start + max(float(timeout_s), float(total_budget_s))
 
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            payload = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite)
-    except Exception:
-        return _base_response(stn, station_name, coords, rad, "UNAVAILABLE", [])
+    payload: Optional[Dict[str, Any]] = None
+    winning_host: Optional[str] = None
+    endpoints_tried = 0
+    last_reason = "upstream_error"
 
-    if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
-        return _base_response(stn, station_name, coords, rad, "UNAVAILABLE", [])
+    for url in endpoints:
+        remaining = deadline - time.monotonic()
+        if endpoints_tried > 0 and remaining < 1.5:
+            break
+        req_timeout = max(1.5, min(float(timeout_s), remaining))
+        query = _build_overpass_query(lat_f, lon_f, rad, req_timeout)
+        body = urllib.parse.urlencode({"data": query}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                "Accept": "application/json",
+                "User-Agent": "FogMode/1.0 (railway connection advisory; non-commercial)",
+            },
+        )
+        host = _host_label(url)
+        endpoints_tried += 1
+        t0 = time.monotonic()
+        try:
+            raw_bytes, attempts = urlopen_with_retry(
+                req, timeout_s=req_timeout, max_retries=per_endpoint_retries, base_backoff_s=0.3
+            )
+            parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite)
+        except Exception as exc:
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            cat = "invalid_response" if isinstance(exc, (ValueError, UnicodeDecodeError)) else categorize_error(exc)
+            last_reason = cat
+            http_status = getattr(exc, "code", None)
+            emit_metrics(
+                {"ProviderRequestFailure": 1, "ProviderLatency": dur_ms},
+                dimensions={"Provider": "overpass"},
+                units={"ProviderRequestFailure": "Count", "ProviderLatency": "Milliseconds"},
+            )
+            log_event(
+                severity="WARN",
+                service="fogmode-common",
+                operation="overpass_fetch",
+                outcome="failure",
+                error_category=cat,
+                duration_ms=dur_ms,
+                fields={
+                    "endpoint": host,
+                    "httpStatus": http_status if isinstance(http_status, int) else None,
+                    "errorType": type(exc).__name__,
+                    "attempts": getattr(exc, "_http_attempts", 1),
+                },
+            )
+            continue
+
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        remark = str(parsed.get("remark") or "").lower() if isinstance(parsed, dict) else ""
+        has_remark_err = bool(remark and ("error" in remark or "timed out" in remark or "timeout" in remark))
+        elements = parsed.get("elements") if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict) or not isinstance(elements, list) or (has_remark_err and not elements):
+            last_reason = "timeout" if ("timeout" in remark or "timed out" in remark) else "invalid_response"
+            emit_metrics(
+                {"ProviderRequestFailure": 1, "ProviderLatency": dur_ms},
+                dimensions={"Provider": "overpass"},
+                units={"ProviderRequestFailure": "Count", "ProviderLatency": "Milliseconds"},
+            )
+            log_event(
+                severity="WARN",
+                service="fogmode-common",
+                operation="overpass_fetch",
+                outcome="failure",
+                error_category=last_reason,
+                duration_ms=dur_ms,
+                fields={"endpoint": host, "reason": "overpass_remark_error" if has_remark_err else "invalid_payload"},
+            )
+            continue
+
+        emit_metrics(
+            {"ProviderRequestSuccess": 1, "ProviderLatency": dur_ms},
+            dimensions={"Provider": "overpass"},
+            units={"ProviderRequestSuccess": "Count", "ProviderLatency": "Milliseconds"},
+        )
+        payload = parsed
+        winning_host = host
+        break
+
+    if payload is None:
+        return _base_response(
+            stn,
+            station_name,
+            coords,
+            rad,
+            "UNAVAILABLE",
+            [],
+            endpoints_tried=endpoints_tried,
+            failure_reason=last_reason,
+        )
 
     seen = set()
     hotels: List[Dict[str, Any]] = []
@@ -212,7 +357,16 @@ def find_nearby_hotels(
 
     hotels.sort(key=lambda h: (h["distanceM"], h["name"].lower()))
     status = "OK" if hotels else "NO_RESULTS"
-    full_res = _base_response(stn, station_name, coords, rad, status, hotels[:MAX_LIMIT])
+    full_res = _base_response(
+        stn,
+        station_name,
+        coords,
+        rad,
+        status,
+        hotels[:MAX_LIMIT],
+        provider_endpoint=winning_host,
+        endpoints_tried=endpoints_tried,
+    )
     _CACHE[cache_key] = (now, full_res)
     out = dict(full_res)
     out["hotels"] = list(full_res["hotels"])[:lim]

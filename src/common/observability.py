@@ -211,6 +211,15 @@ def categorize_error(exc_or_code: Any) -> str:
         if isinstance(exc_or_code, (ValueError, TypeError, KeyError)):
             return "validation"
         name = type(exc_or_code).__name__.lower()
+        http_code = getattr(exc_or_code, "code", None)
+        if "httperror" in name and isinstance(http_code, int):
+            if http_code == 429:
+                return "throttled"
+            if http_code in (401, 403):
+                return "auth"
+            if http_code in (408, 504):
+                return "timeout"
+            return "upstream_error"
         if "urlerror" in name or "httperror" in name or "connection" in name:
             return "upstream_error"
         return "internal_error"

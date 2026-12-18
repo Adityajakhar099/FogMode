@@ -8,9 +8,12 @@ staleness uncertainty bounds:
 
 IMPORTANT — MODEL ASSUMPTIONS & CALIBRATION DISCLAIMER:
   1. `risk_score` (and `p_miss`) is an *uncalibrated heuristic risk score* in [0, 1],
-     NOT an empirically calibrated probability of missing a connection. No historical
-     railway delay dataset was used to fit the fog presets, drift weights, or recovery
-     caps.
+     NOT an empirically calibrated probability of missing a connection. An optional
+     variance-weighted Empirical-Bayes historical prior blend (`blend_historical_prior`,
+     capped at `MAX_HISTORICAL_PRIOR_WEIGHT = 0.30` and fit strictly on the `train` split
+     of `pjay-in/indian-railways-delays`, `2026-10-10_`, CC BY 4.0) may adjust `mu` and
+     widen `sigma` when a live leg is stale or far out; the fog presets, drift weights,
+     and recovery caps remain uncalibrated heuristics.
   2. Delay distributions for leg 1 and leg 2 are assumed independent and Gaussian.
   3. Staleness vs. inherent running uncertainty:
      - `sigma_model = sqrt(s0^2 + (a * L)^2)` captures baseline + running uncertainty
@@ -78,13 +81,16 @@ IMPORTANT — MODEL ASSUMPTIONS & CALIBRATION DISCLAIMER:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from math import erf, isfinite, sqrt
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # Semantic version of the risk-engine logic (metadata only; recorded on every prospective snapshot).
-MODEL_VERSION = "fogmode-risk-3.5.0"
+MODEL_VERSION = "fogmode-risk-3.6.0"
+
+# Maximum Empirical-Bayes blend weight for historical arrival-delay priors (selected on val split).
+MAX_HISTORICAL_PRIOR_WEIGHT = 0.30
 
 # Uncalibrated heuristic presets (not derived from historical railway data).
 FOG_PRESETS = {
@@ -416,6 +422,12 @@ class RiskAssessment:
     rho_source: str = "default_independent_unverified"
     is_calibrated_probability: bool = False
     risk_score_kind: str = "uncalibrated_heuristic_score"
+    leg1_prior_weight: float = 0.0
+    leg1_live_mu: Optional[float] = None
+    leg1_prior_mu: Optional[float] = None
+    leg2_prior_weight: float = 0.0
+    leg2_live_mu: Optional[float] = None
+    leg2_prior_mu: Optional[float] = None
 
 
 def is_short_terminated_before_transfer(report: Report, transfer_stn: Optional[str] = None) -> bool:
@@ -1092,6 +1104,85 @@ def _combine_disruption_reason(
     return None
 
 
+def _historical_prior_sigma(prior: Mapping[str, Any]) -> float:
+    """Estimate prior spread (minutes) from p90 - median, clamped to [15, 120] min."""
+    med = prior.get("medianMin")
+    p90 = prior.get("p90Min")
+    if med is None or p90 is None or isinstance(med, bool) or isinstance(p90, bool):
+        return 45.0
+    try:
+        med_f = float(med)
+        p90_f = float(p90)
+    except (TypeError, ValueError):
+        return 45.0
+    if not (isfinite(med_f) and isfinite(p90_f)):
+        return 45.0
+    return max(15.0, min(120.0, (p90_f - med_f) / 1.2816))
+
+
+def blend_historical_prior(
+    mu_live: float,
+    sigma_live: float,
+    prior: Optional[Mapping[str, Any]],
+    *,
+    stale_min: Optional[float] = None,
+    run_left_min: Optional[float] = None,
+    max_weight: float = MAX_HISTORICAL_PRIOR_WEIGHT,
+) -> Tuple[float, float, float, Optional[float]]:
+    """Variance-weighted Empirical-Bayes blend of a live delay estimate with a historical prior.
+
+    Returns `(mu_blend, sigma_blend, weight, prior_mu)`.
+    Properties:
+      - Returns `(mu_live, sigma_live, 0.0, None)` when `prior` is unavailable, lacks
+        `HIGH`/`MEDIUM` confidence, or falls back past `route_stop`/`train`/`station`.
+      - `weight == 0.0` when `stale_min <= 15` and `run_left_min <= 45` (fresh & imminent).
+      - Uses the law-of-total-variance mixture floor `sqrt(sigma_live^2 + w*(1-w)*(mu_live-mu_h)^2)`,
+        so blending never shrinks uncertainty below `sigma_live` and widens when live and
+        historical prior disagree.
+      - Rejects non-finite inputs gracefully without raising.
+    """
+    if not prior or not isinstance(prior, Mapping) or not prior.get("available"):
+        return mu_live, sigma_live, 0.0, None
+    if str(prior.get("matchLevel") or "") not in ("route_stop", "train", "station"):
+        return mu_live, sigma_live, 0.0, None
+    conf = str(prior.get("confidence") or "")
+    conf_factor = 1.0 if conf == "HIGH" else (0.5 if conf == "MEDIUM" else 0.0)
+    if conf_factor <= 0.0 or not isfinite(float(max_weight)) or float(max_weight) <= 0.0:
+        return mu_live, sigma_live, 0.0, None
+
+    raw_mu = prior.get("shrunkExpectedDelayMin")
+    if raw_mu is None:
+        raw_mu = prior.get("meanMin")
+    if raw_mu is None or isinstance(raw_mu, bool):
+        return mu_live, sigma_live, 0.0, None
+    try:
+        mu_h = float(raw_mu)
+    except (TypeError, ValueError):
+        return mu_live, sigma_live, 0.0, None
+    if not isfinite(mu_h):
+        return mu_live, sigma_live, 0.0, None
+
+    stale_term = 0.0
+    if stale_min is not None and not isinstance(stale_min, bool) and isfinite(float(stale_min)):
+        stale_term = max(0.0, (float(stale_min) - 15.0) / 60.0)
+    run_term = 0.0
+    if run_left_min is not None and not isinstance(run_left_min, bool) and isfinite(float(run_left_min)):
+        run_term = max(0.0, (float(run_left_min) - 45.0) / 180.0)
+    horizon_factor = min(1.0, max(stale_term, run_term))
+    if horizon_factor <= 0.0:
+        return mu_live, sigma_live, 0.0, mu_h
+
+    sig_h = _historical_prior_sigma(prior)
+    p_live = 1.0 / (max(5.0, float(sigma_live)) ** 2)
+    p_prior = (1.0 / (sig_h ** 2)) * horizon_factor * conf_factor
+    w = min(min(1.0, float(max_weight)), p_prior / (p_live + p_prior))
+    if w <= 0.0:
+        return mu_live, sigma_live, 0.0, mu_h
+    mu_b = (1.0 - w) * float(mu_live) + w * mu_h
+    sig_b = sqrt(float(sigma_live) ** 2 + w * (1.0 - w) * ((float(mu_live) - mu_h) ** 2))
+    return mu_b, sig_b, w, mu_h
+
+
 def assess_connection(
     trip: Trip,
     now_min: float,
@@ -1110,6 +1201,8 @@ def assess_connection(
     visibility_m: Optional[float] = None,
     visibility_m_leg2: Optional[float] = None,
     rho: Optional[float] = None,
+    leg1_prior: Optional[Mapping[str, Any]] = None,
+    leg2_prior: Optional[Mapping[str, Any]] = None,
 ) -> RiskAssessment:
     """Evaluate two-train connection risk with explicit operational status and uncertainty.
 
@@ -1328,6 +1421,48 @@ def assess_connection(
             mct_sd=m_sd,
         )
 
+    # Optional Empirical-Bayes historical prior blend (strictly non-shrinking sigma).
+    # Applied only when a caller supplies a qualified prior and the leg is stale or far out;
+    # keeps `leg1.mu`/`leg1.sigma_model` consistent with `shortfall`, `base_sd`, and `score`.
+    leg1_live_mu_orig = leg1.mu
+    leg1_prior_w = 0.0
+    leg1_prior_mu: Optional[float] = None
+    if leg1_prior is not None:
+        mu1_b, sd1_b, leg1_prior_w, leg1_prior_mu = blend_historical_prior(
+            leg1.mu,
+            leg1.sigma_model,
+            leg1_prior,
+            stale_min=leg1.stale_min,
+            run_left_min=leg1.run_left_min,
+        )
+        if leg1_prior_w > 0.0:
+            leg1 = replace(
+                leg1,
+                mu=mu1_b,
+                sigma_model=sd1_b,
+                sigma=sqrt(sd1_b ** 2 + leg1.sigma_stale ** 2),
+            )
+
+    leg2_live_mu_orig = leg2.mu
+    leg2_prior_w = 0.0
+    leg2_prior_mu: Optional[float] = None
+    if leg2_prior is not None and leg2.mu is not None and leg2.sigma_model is not None:
+        mu2_b, sd2_b, leg2_prior_w, leg2_prior_mu = blend_historical_prior(
+            leg2.mu,
+            leg2.sigma_model,
+            leg2_prior,
+            stale_min=leg2.stale_min,
+            run_left_min=leg2.run_left_min,
+        )
+        if leg2_prior_w > 0.0:
+            l2_stale_sd = 0.0 if leg2.sigma_stale is None else leg2.sigma_stale
+            leg2 = replace(
+                leg2,
+                mu=mu2_b,
+                sigma_model=sd2_b,
+                sigma=sqrt(sd2_b ** 2 + l2_stale_sd ** 2),
+            )
+
     conditional_on_leg2 = leg2.mu is None
     conn_mu = trip.hold_min if conditional_on_leg2 else leg2.mu
     shortfall = (leg1.mu - conn_mu) + trip.mct_min - trip.gap_min
@@ -1435,6 +1570,12 @@ def assess_connection(
         mct_sd=m_sd,
         rho_used=rho_eff,
         rho_source="ignored_conditional_leg2" if (rho_validated is not None and conditional_on_leg2) else rho_source,
+        leg1_prior_weight=round(leg1_prior_w, 4),
+        leg1_live_mu=round(leg1_live_mu_orig, 2) if (leg1_prior_w > 0.0 and leg1_live_mu_orig is not None) else None,
+        leg1_prior_mu=round(leg1_prior_mu, 2) if (leg1_prior_w > 0.0 and leg1_prior_mu is not None) else None,
+        leg2_prior_weight=round(leg2_prior_w, 4),
+        leg2_live_mu=round(leg2_live_mu_orig, 2) if (leg2_prior_w > 0.0 and leg2_live_mu_orig is not None) else None,
+        leg2_prior_mu=round(leg2_prior_mu, 2) if (leg2_prior_w > 0.0 and leg2_prior_mu is not None) else None,
     )
 
 

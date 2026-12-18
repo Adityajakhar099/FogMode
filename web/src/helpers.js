@@ -50,6 +50,49 @@ export function getSafeHttpUrl(raw) {
   }
 }
 
+export function getSafeTelHref(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[^0-9+]/g, "");
+  return cleaned.length >= 6 ? `tel:${cleaned}` : null;
+}
+
+/**
+ * Classify overall data provenance/freshness into LIVE, STALE, SIMULATED, or UNAVAILABLE.
+ */
+export function classifyDataFreshness(trip, activeTrip = null) {
+  const t = trip || {};
+  const at = activeTrip || t;
+  const prov = String(t.provider || "sim").trim().toLowerCase();
+  const providerLabel = prov === "railradar" ? "RailRadar" : prov === "http" ? "HTTP Feed" : "Demo Simulator";
+  const lastUpdatedRaw =
+    at?.leg1LiveMeta?.last_updated_at ||
+    at?.leg2LiveMeta?.last_updated_at ||
+    t?.leg1LiveMeta?.last_updated_at ||
+    t?.evaluatedAt ||
+    t?.updatedAt ||
+    null;
+  const lastUpdated = fmtCachedTime(lastUpdatedRaw);
+
+  if (prov === "sim" || t.dataSource === "simulated") {
+    return { code: "SIMULATED", label: "SIMULATED — not live", tone: "warn", providerLabel, lastUpdated };
+  }
+  const d1 = String(at?.leg1DataStatus || t?.leg1DataStatus || "").toUpperCase();
+  const d2 = String(at?.leg2DataStatus || t?.leg2DataStatus || "").toUpperCase();
+  const stale = at?.staleMin != null ? Number(at.staleMin) : t?.staleMin != null ? Number(t.staleMin) : null;
+  const state = String(at?.state || t?.state || "").toUpperCase();
+
+  if (state === "UNKNOWN" && (at?.mu == null || d1 === "MISSING" || d1 === "UNAVAILABLE")) {
+    return { code: "UNAVAILABLE", label: "UNAVAILABLE", tone: "neutral", providerLabel, lastUpdated };
+  }
+  if (d1 === "STALE" || d2 === "STALE" || (stale !== null && Number.isFinite(stale) && stale >= 45)) {
+    return { code: "STALE", label: "STALE", tone: "warn", providerLabel, lastUpdated };
+  }
+  if (at?.mu == null && state !== "DISRUPTED") {
+    return { code: "UNAVAILABLE", label: "UNAVAILABLE", tone: "neutral", providerLabel, lastUpdated };
+  }
+  return { code: "LIVE", label: `LIVE · ${providerLabel}`, tone: "live", providerLabel, lastUpdated };
+}
+
 export const PROFILE_MULTIPLIERS = {
   easy: 0.75,
   normal: 1.0,

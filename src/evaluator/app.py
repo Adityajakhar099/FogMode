@@ -5,7 +5,7 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,6 +30,7 @@ from common.fogmode_risk import (
     normalize_train_status,
     should_alert,
 )
+from common.historical_priors import build_trip_historical_context
 from common.messages import render_alert
 from common.observability import (
     categorize_error,
@@ -355,7 +356,27 @@ def _fetch_extra_reports_parallel(
             pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    prov_name = str(trip.get("provider", "sim")).strip().lower() if isinstance(trip, dict) else "sim"
+    if prov_name != "sim":
+        missing_extra = sum(1 for v in results.values() if v is None)
+        if missing_extra:
+            emit_metrics({"ProviderDataUnavailable": missing_extra}, dimensions={"Provider": prov_name})
     return results
+
+
+def _prior_blend_from_assessment(a: Any) -> Optional[Dict[str, Any]]:
+    w1 = float(getattr(a, "leg1_prior_weight", 0.0) or 0.0)
+    w2 = float(getattr(a, "leg2_prior_weight", 0.0) or 0.0)
+    if w1 <= 0.0 and w2 <= 0.0:
+        return None
+    out: Dict[str, Any] = {"leg1Weight": round(w1, 4), "leg2Weight": round(w2, 4)}
+    if w1 > 0.0:
+        out["leg1LiveMu"] = getattr(a, "leg1_live_mu", None)
+        out["leg1PriorMu"] = getattr(a, "leg1_prior_mu", None)
+    if w2 > 0.0:
+        out["leg2LiveMu"] = getattr(a, "leg2_live_mu", None)
+        out["leg2PriorMu"] = getattr(a, "leg2_prior_mu", None)
+    return out
 
 
 def _transfer_summary_from_assessment(tr_meta: Dict[str, Any], a: Any) -> Dict[str, Any]:
@@ -364,6 +385,7 @@ def _transfer_summary_from_assessment(tr_meta: Dict[str, Any], a: Any) -> Dict[s
         if a.risk_score_range is not None
         else None
     )
+    blend = _prior_blend_from_assessment(a)
     return {
         **tr_meta,
         "state": a.state,
@@ -384,6 +406,7 @@ def _transfer_summary_from_assessment(tr_meta: Dict[str, Any], a: Any) -> Dict[s
         "leg2DataStatus": a.leg2.data_status,
         "staleMin": round(a.stale_min, 1) if a.stale_min is not None else None,
         "isCalibratedProbability": a.is_calibrated_probability,
+        "priorBlend": blend,
     }
 
 
@@ -605,6 +628,17 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
     reports1 = _to_reports(raw1)
     reports2 = _to_reports(raw2)
 
+    historical_ctx = build_trip_historical_context(
+        t["leg1"].get("train"),
+        t["leg2"].get("train"),
+        transfer_stn_str,
+        t["leg1"].get("schedArr"),
+        t["leg2"].get("schedDep"),
+        legs=t.get("legs") if isinstance(t.get("legs"), list) else None,
+        transfers=t.get("transfers") if isinstance(t.get("transfers"), list) else None,
+    )
+    evaluated_at_iso = datetime.fromtimestamp(now_epoch, tz=timezone.utc).isoformat()
+
     def _persist_no_data() -> Dict[str, Any]:
         """Persist clock progress and any leg-2 reports without claiming SAFE."""
         prev_state = str(t.get("state", "UNKNOWN"))
@@ -619,6 +653,8 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
             "dataSufficient": False,
             "leg1Reports": raw1,
             "leg2Reports": raw2,
+            "historicalContext": historical_ctx,
+            "evaluatedAt": evaluated_at_iso,
             "updatedAt": int(now_epoch),
             "version": new_ver,
             **extra,
@@ -863,6 +899,7 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
     )
     prev_seen_leg1 = _fl(t.get("lastSeenMin"))
     prev_seen_leg2 = _fl(t.get("lastSeenMinLeg2"))
+    use_historical_blend = prov_name != "sim" and bool(historical_ctx.get("available"))
     assessment = assess_connection(
         trip=trip_model,
         now_min=now_min,
@@ -880,6 +917,8 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
         visibility_m=vis_leg1,
         visibility_m_leg2=vis_leg2,
         rho=rho_input,
+        leg1_prior=historical_ctx.get("leg1") if use_historical_blend else None,
+        leg2_prior=historical_ctx.get("leg2") if use_historical_blend else None,
     )
 
     t0_no_data = not reports1 and not assessment.disrupted
@@ -1055,6 +1094,8 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
             )
             tr_weather = get_corridor_fog(tr_s, fallback_fog=fallback_fog, enable_live=use_live_weather, **extra_weather_kw)
             tr_fog = str(tr_weather.get("fogCategory", fallback_fog))
+            tr_hist_list = historical_ctx.get("perTransfer") if use_historical_blend else None
+            tr_hist = tr_hist_list[idx] if (isinstance(tr_hist_list, list) and idx < len(tr_hist_list)) else {}
             tr_a = assess_connection(
                 trip=tr_model,
                 now_min=now_min,
@@ -1070,6 +1111,8 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
                 visibility_m=tr_weather.get("minVisibilityM"),
                 visibility_m_leg2=tr_weather.get("minVisibilityM"),
                 rho=rho_input,
+                leg1_prior=tr_hist.get("arriving") if isinstance(tr_hist, dict) else None,
+                leg2_prior=tr_hist.get("departing") if isinstance(tr_hist, dict) else None,
             )
             tr_eta = tr_a.eta_left_min
             eta_by_transfer[idx] = tr_eta
@@ -1105,6 +1148,28 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
 
         if t0_no_data and not any_extra_usable:
             return _persist_no_data()
+
+        # Propagate non-mutating downstream impact from disrupted/critical earlier transfers
+        # while keeping each transfer's own independent state and riskScore intact.
+        prior_issue_reason: Optional[str] = None
+        for idx_tr, tr_obj in enumerate(updated_transfers):
+            tr_obj["priorTransferAffected"] = prior_issue_reason is not None
+            if prior_issue_reason is not None:
+                tr_obj["priorTransferReason"] = prior_issue_reason
+            else:
+                tr_obj.pop("priorTransferReason", None)
+            if prior_issue_reason is None:
+                st_cur = str(tr_obj.get("state") or "UNKNOWN")
+                if tr_obj.get("disrupted") or st_cur == "DISRUPTED":
+                    prior_issue_reason = (
+                        f"Earlier transfer T{idx_tr + 1} at {tr_obj.get('station', '?')} is DISRUPTED — "
+                        "this subsequent connection may be unreachable."
+                    )
+                elif st_cur == "CRITICAL":
+                    prior_issue_reason = (
+                        f"Earlier transfer T{idx_tr + 1} at {tr_obj.get('station', '?')} is CRITICAL "
+                        "(high missed-connection risk) — this subsequent connection depends on catching it."
+                    )
 
         overall_state = max(
             (str(tr.get("state", "UNKNOWN")) for tr in updated_transfers),
@@ -1366,6 +1431,12 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
         "lastAlertedPlatforms": updated_alerted_platforms if (alert or not new_platform_changes) else dict(t.get("lastAlertedPlatforms") or {}),
         "platformChanges": platform_history,
         "overallState": overall_state,
+        "historicalContext": historical_ctx,
+        "priorBlend": _prior_blend_from_assessment(assessment),
+        "evaluatedAt": evaluated_at_iso,
+        "missedConnectionLikely": bool(
+            (overall_state if is_multi_leg else state) in ("CRITICAL", "DISRUPTED")
+        ),
         "overallRiskScore": overall_risk_score,
         "overallRiskKind": overall_risk_kind,
         **({"transfers": updated_transfers} if updated_transfers is not None else {}),
@@ -1680,16 +1751,37 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
         recommendation_note = None
         if r_l1_reaches and r_mu1 is not None and r_sd1 is not None:
             cautious_arr = float(r_trip["arrMinOfDay"]) + cautious_eta_delay(r_mu1, r_sd1)
-            rec = recommend_services(
-                TIMETABLE,
-                r_trip["transferStn"],
-                cautious_arr,
-                float(r_trip["mctMin"]),
-                destination=str(r_trip["destStn"]) if r_trip.get("destStn") else None,
-                exclude_train=r_trip["leg2"]["train"],
-                base_date=r_date,
-                feeder_eta_uncertain=r_unc in ("HIGH", "INSUFFICIENT_DATA"),
-            )
+            r_dest = str(r_trip["destStn"]) if r_trip.get("destStn") else None
+            r_unc_flag = r_unc in ("HIGH", "INSUFFICIENT_DATA")
+            rec = None
+            if prov_name == "railradar" and r_dest:
+                from common.railradar import get_cached_live_train, recommend_trains_between
+
+                live_rec = recommend_trains_between(
+                    r_trip["transferStn"],
+                    r_dest,
+                    eta_min_of_day=cautious_arr,
+                    mct_min=float(r_trip["mctMin"]),
+                    exclude_train=r_trip["leg2"]["train"],
+                    k=3,
+                    base_date=r_date,
+                    status_lookup=lambda tn, dd, st: get_cached_live_train(tn, dd, st, leg="leg2"),
+                    feeder_eta_uncertain=r_unc_flag,
+                )
+                if live_rec.options:
+                    rec = live_rec
+            if rec is None:
+                rec = recommend_services(
+                    TIMETABLE,
+                    r_trip["transferStn"],
+                    cautious_arr,
+                    float(r_trip["mctMin"]),
+                    destination=r_dest,
+                    exclude_train=r_trip["leg2"]["train"],
+                    base_date=r_date,
+                    feeder_eta_uncertain=r_unc_flag,
+                    allow_demo_fallback=(prov_name == "sim"),
+                )
             opts = rec.options
             recommendation_note = rec.explanation
         else:
@@ -1742,7 +1834,9 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
     if finished_sim:
         _stop_schedule(trip_id, request_id=req_id)
         if t.get("email"):
-            remove_trip_from_email_subscription(sns, TOPIC, str(t["email"]), trip_id)
+            rm_status = remove_trip_from_email_subscription(sns, TOPIC, str(t["email"]), trip_id)
+            if rm_status == "error":
+                emit_metrics({"SnsCleanupFailure": 1}, dimensions={"Service": "fogmode-evaluator"})
 
     eval_dur_ms = (time.monotonic() - start_mono) * 1000.0
     emit_metrics(
@@ -1793,6 +1887,12 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
         "alertDelivered": alert_delivered,
         "why": why,
         "overallState": overall_state,
+        "historicalContext": historical_ctx,
+        "priorBlend": _prior_blend_from_assessment(assessment),
+        "evaluatedAt": evaluated_at_iso,
+        "missedConnectionLikely": bool(
+            (overall_state if is_multi_leg else state) in ("CRITICAL", "DISRUPTED")
+        ),
         "overallRiskScore": overall_risk_score,
         "overallRiskKind": overall_risk_kind,
         "modelVersion": MODEL_VERSION,

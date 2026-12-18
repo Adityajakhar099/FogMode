@@ -34,16 +34,20 @@ function interpolateAlongPath(points, frac) {
   return points[points.length - 1];
 }
 
-function buildFallbackStops(fromCode, toCode, stationsMap) {
+function buildFallbackStops(fromCode, toCode, stationsMap, useDemoCorridor = false) {
   const from = String(fromCode || "").toUpperCase();
   const to = String(toCode || "").toUpperCase();
-  const iA = DEMO_CORRIDOR_ORDER.indexOf(from);
-  const iB = DEMO_CORRIDOR_ORDER.indexOf(to);
   let codes = [];
-  if (iA >= 0 && iB >= 0) {
-    const step = iB >= iA ? 1 : -1;
-    for (let i = iA; step > 0 ? i <= iB : i >= iB; i += step) {
-      codes.push(DEMO_CORRIDOR_ORDER[i]);
+  if (useDemoCorridor) {
+    const iA = DEMO_CORRIDOR_ORDER.indexOf(from);
+    const iB = DEMO_CORRIDOR_ORDER.indexOf(to);
+    if (iA >= 0 && iB >= 0) {
+      const step = iB >= iA ? 1 : -1;
+      for (let i = iA; step > 0 ? i <= iB : i >= iB; i += step) {
+        codes.push(DEMO_CORRIDOR_ORDER[i]);
+      }
+    } else {
+      codes = [from, to].filter(Boolean);
     }
   } else {
     codes = [from, to].filter(Boolean);
@@ -86,7 +90,7 @@ function fmtMinOfDay(mins) {
   return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
 
-export default function JourneyMap({ trip, stations, options = [], isSim, focusTarget, focusSeq }) {
+export default function JourneyMap({ trip, stations, options = [], hotels = [], isSim, focusTarget, focusSeq }) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const layersRef = useRef(null);
@@ -105,19 +109,19 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
   const geo = useMemo(() => {
     const leg1 = trip?.leg1 || {};
     const leg2 = trip?.leg2 || {};
-    const transfer = String(trip?.transferStn || "CNB").toUpperCase();
-    const dest = String(trip?.destStn || "PRYJ").toUpperCase();
-    const board = String(leg1.boardingStn || leg1.origin || "NDLS").toUpperCase();
+    const transfer = String(trip?.transferStn || (isSim ? "CNB" : "")).toUpperCase();
+    const dest = String(trip?.destStn || (isSim ? "PRYJ" : "")).toUpperCase();
+    const board = String(leg1.boardingStn || leg1.origin || (isSim ? "NDLS" : "")).toUpperCase();
 
     const stops1 =
       leg1.mapStops?.length >= 2
         ? leg1.mapStops.map((s) => ({ ...s, lat: Number(s.lat), lon: Number(s.lon) }))
-        : buildFallbackStops(board, transfer, stations);
+        : buildFallbackStops(board, transfer, stations, Boolean(isSim));
 
     const stops2 =
       leg2.mapStops?.length >= 2
         ? leg2.mapStops.map((s) => ({ ...s, lat: Number(s.lat), lon: Number(s.lon) }))
-        : buildFallbackStops(transfer, dest, stations);
+        : buildFallbackStops(transfer, dest, stations, Boolean(isSim));
 
     const path1 =
       leg1.mapPath?.length >= 2
@@ -133,7 +137,7 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
     let inboundPath2 = [];
     if (leg2.inboundPath?.length >= 2) {
       inboundPath2 = leg2.inboundPath.map(([la, lo]) => [Number(la), Number(lo)]);
-    } else if (stations?.LKO && stations?.[transfer] && transfer !== "LKO") {
+    } else if (isSim && stations?.LKO && stations?.[transfer] && transfer !== "LKO") {
       // In demo mode, Train 2 approaches CNB from Lucknow (northeast branch) so both trains converge cleanly!
       inboundPath2 = [
         [Number(stations.LKO.lat), Number(stations.LKO.lon)],
@@ -547,7 +551,29 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
         )
         .addTo(group);
     }
-  }, [geo, trip, isSim, weatherByCode]);
+
+    // 9. Optional Nearby Hotel Markers (OSM Overpass — locations only, availability not verified)
+    if (Array.isArray(hotels)) {
+      hotels.forEach((h) => {
+        const hLat = Number(h?.lat);
+        const hLon = Number(h?.lon);
+        if (!Number.isFinite(hLat) || !Number.isFinite(hLon)) return;
+        const addrLine = h.address ? `<br/>${escapeHtml(h.address)}` : "";
+        const phoneLine = h.phone ? `<br/>Tel: ${escapeHtml(h.phone)}` : "";
+        const distLine = h.distanceM != null ? ` · ${Math.round(Number(h.distanceM))} m` : "";
+        L.marker([hLat, hLon], {
+          icon: makeLandmarkIcon("#0f766e", "#ffffff", "H"),
+          zIndexOffset: 400
+        })
+          .bindPopup(
+            `<b>${escapeHtml(h.name)}</b><br/>${escapeHtml(String(h.category || "lodging").replace("_", " "))}${distLine}${addrLine}${phoneLine}` +
+              `<br/><i>Locations only — availability not verified</i>`
+          )
+          .bindTooltip(`${escapeHtml(h.name)}`, { direction: "top" })
+          .addTo(group);
+      });
+    }
+  }, [geo, trip, isSim, weatherByCode, hotels]);
 
   const fitAll = () => {
     const map = mapRef.current;

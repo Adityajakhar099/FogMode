@@ -81,4 +81,5 @@ Fog Mode is **advisory only**. Risk scores are **uncalibrated heuristic indicato
 - [Authentication & Cognito Setup](docs/phase-6b-auth-setup.md)
 - [CloudWatch Monitoring & Observability](docs/phase-6e-cloudwatch-monitoring.md)
 - [Security, Performance & Reliability Audit](docs/phase-6e-security-performance-audit.md)
+- [Real-World Readiness Report & Capability Matrix](docs/real-world-readiness-report.md)
 - [Historical Data & Prospective Validation](docs/phase-6d-prospective-validation.md)

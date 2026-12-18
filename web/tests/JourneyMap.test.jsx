@@ -80,12 +80,19 @@ describe("JourneyMap — XSS Escaping & Missing Delay Honesty", () => {
       PRYJ: { name: "Prayagraj", lat: 25.44, lon: 81.83 }
     };
 
-    render(<JourneyMap trip={trip} stations={stations} options={[]} isSim={true} />);
+    const hotels = [
+      { id: "n1", name: "Safe <img src=x> Inn", category: "hotel", lat: 26.451, lon: 80.351, distanceM: 220, phone: "+91 512 123456" }
+    ];
+
+    render(<JourneyMap trip={trip} stations={stations} options={[]} hotels={hotels} isSim={true} />);
 
     const allHtml = [...capturedPopups, ...capturedIcons].join("\n");
     expect(allHtml).not.toContain("<script>");
+    expect(allHtml).not.toContain("<img ");
     expect(allHtml).toContain("&lt;script&gt;");
     expect(allHtml).toContain("Sched.");
+    expect(allHtml).toContain("availability not verified");
+    expect(allHtml).toContain("+91 512 123456");
     // Train 2 must NOT claim "On time" when muConn is null / MISSING
     const t2Popup = capturedPopups.find((p) => p.includes("12418"));
     expect(t2Popup).toBeDefined();

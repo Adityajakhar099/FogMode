@@ -15,6 +15,7 @@ from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
 
 from common.fogmode_risk import normalize_train_status
+from common.http_retry import urlopen_with_retry
 from common.observability import categorize_error, emit_metrics, log_event
 
 BASE_URL = "https://api.railradar.in/v1"
@@ -87,9 +88,10 @@ def _get_json(path: str, ttl_s: float = LIVE_CACHE_TTL_S, timeout_s: float = 6.0
         },
     )
     t0 = time.monotonic()
+    attempts = 1
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            payload = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_constant)
+        raw_bytes, attempts = urlopen_with_retry(req, timeout_s=timeout_s, max_retries=1)
+        payload = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite_constant)
         dur_ms = (time.monotonic() - t0) * 1000.0
         if isinstance(payload, dict) and payload.get("success") and isinstance(payload.get("data"), dict):
             _RESP_CACHE[path] = (now, payload["data"])
@@ -128,7 +130,7 @@ def _get_json(path: str, ttl_s: float = LIVE_CACHE_TTL_S, timeout_s: float = 6.0
             outcome="failure",
             error_category=categorize_error(exc),
             duration_ms=dur_ms,
-            fields={"errorType": type(exc).__name__},
+            fields={"errorType": type(exc).__name__, "attempts": getattr(exc, "_http_attempts", attempts)},
         )
         return None
 
@@ -196,6 +198,8 @@ def fetch_live_train(
     run_left: Optional[float] = None
     provenance = "observed"
     platform = None
+    scheduled_time: Optional[str] = None
+    actual_time: Optional[str] = None
 
     if halt:
         platform = halt.get("platform")
@@ -203,9 +207,13 @@ def fetch_live_train(
         if leg in ("leg1", "arrival"):
             raw_d = halt.get("delayArrival")
             sched_iso = halt.get("scheduledArrival") or halt.get("scheduledDeparture")
+            actual_iso = halt.get("actualArrival") or halt.get("actualDeparture")
         else:
             raw_d = halt.get("delayDeparture") if halt.get("delayDeparture") is not None else halt.get("delayArrival")
             sched_iso = halt.get("scheduledDeparture") or halt.get("scheduledArrival")
+            actual_iso = halt.get("actualDeparture") or halt.get("actualArrival")
+        scheduled_time = str(sched_iso) if sched_iso else None
+        actual_time = str(actual_iso) if actual_iso else None
         if raw_d is not None:
             delay = _finite_float_opt(raw_d)
         sched_epoch = _parse_iso_epoch(sched_iso)
@@ -239,16 +247,75 @@ def fetch_live_train(
         "run_left_min": round(run_left, 1) if run_left is not None and isfinite(run_left) else None,
         "status": norm_status,
         "source": "railradar-live",
+        "provider": "railradar",
+        "is_live": bool(data.get("isLive")),
         "kind": "observed" if provenance == "observed" else "estimated",
         "train_name": data.get("trainName"),
         "platform": platform,
+        "platform_source": "railradar-live" if platform is not None else None,
+        "scheduled_time": scheduled_time,
+        "actual_time": actual_time,
         "current_station": cur_loc.get("stationCode"),
         "current_station_name": cur_loc.get("stationName"),
         "current_lat": cur_lat,
         "current_lon": cur_lon,
         "speed_kmh": _finite_float_opt(cur_loc.get("speedKmh")),
         "last_updated_at": data.get("lastUpdatedAt"),
+        "fetched_at": datetime.fromtimestamp(now_epoch, tz=timezone.utc).isoformat(),
     }
+
+
+def _live_train_cache_path(train_no: str, date_str: Optional[str]) -> str:
+    tno = urllib.parse.quote(str(train_no).strip(), safe="")
+    qs = f"?date={urllib.parse.quote(str(date_str).strip(), safe='')}" if date_str else ""
+    return f"/trains/{tno}/live{qs}"
+
+
+def is_live_train_cached(train_no: str, date_str: Optional[str] = None) -> bool:
+    """Return True if a live-train payload is currently warm in the local TTL cache."""
+    if not str(train_no or "").strip():
+        return False
+    cached = _RESP_CACHE.get(_live_train_cache_path(train_no, date_str))
+    return bool(cached and (time.time() - cached[0]) < LIVE_CACHE_TTL_S)
+
+
+def get_cached_live_train(
+    train_no: str,
+    date_str: Optional[str],
+    transfer_stn: str,
+    *,
+    now_epoch: Optional[float] = None,
+    leg: str = "leg2",
+) -> Optional[Dict[str, Any]]:
+    """Return normalized live train status ONLY if already warm in `_RESP_CACHE` (zero API quota).
+
+    Includes explicit `stale_min` computed from `lastUpdatedAt` vs `now_epoch` so callers such as
+    `recommend.py` can evaluate staleness and clock skew without requiring a trip `origin_epoch`.
+    """
+    if not str(train_no or "").strip():
+        return None
+    path = _live_train_cache_path(train_no, date_str)
+    now_ep = time.time() if now_epoch is None else float(now_epoch)
+    cached = _RESP_CACHE.get(path)
+    if not cached or (now_ep - cached[0]) >= LIVE_CACHE_TTL_S or (time.time() - cached[0]) >= LIVE_CACHE_TTL_S:
+        return None
+    rep = fetch_live_train(
+        train_no=str(train_no).strip(),
+        date_str=str(date_str or "").strip(),
+        transfer_stn=transfer_stn,
+        now_min=0.0,
+        now_epoch=now_ep,
+        origin_epoch=now_ep,
+        leg=leg,
+    )
+    if rep is None:
+        return None
+    updated_ep = _parse_iso_epoch(rep.get("last_updated_at"))
+    if updated_ep is not None:
+        rep["stale_min"] = round((now_ep - updated_ep) / 60.0, 2)
+    else:
+        rep["stale_min"] = round(max(0.0, (now_ep - cached[0]) / 60.0), 2)
+    return rep
 
 
 def fetch_train_schedule(train_no: str) -> Optional[Dict[str, Any]]:
