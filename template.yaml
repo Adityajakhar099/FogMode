@@ -125,15 +125,6 @@ Resources:
       DefaultRouteSettings:
         ThrottlingBurstLimit: 20
         ThrottlingRateLimit: 10
-      Auth:
-        DefaultAuthorizer: CognitoJwt
-        Authorizers:
-          CognitoJwt:
-            IdentitySource: $request.header.Authorization
-            JwtConfiguration:
-              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${FogModeUserPool}'
-              audience:
-                - !Ref FogModeUserPoolClient
       CorsConfiguration:
         AllowOrigins:
           - https://main.d360c8gxcgo7y0.amplifyapp.com
@@ -316,7 +307,7 @@ Resources:
         Variables:
           EVALUATOR_ARN: !GetAtt EvaluatorFunction.Arn
           SCHEDULER_ROLE_ARN: !GetAtt SchedulerExecutionRole.Arn
-          AUTH_REQUIRED: 'true'
+          AUTH_REQUIRED: 'false'
           COGNITO_USER_POOL_ID: !Ref FogModeUserPool
           MAX_ACTIVE_TRIPS_PER_USER: '5'
           MAX_SNS_TRIPS_PER_EMAIL: '5'
@@ -359,16 +350,12 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /health
             Method: GET
-            Auth:
-              Authorizer: NONE
         Scenarios:
           Type: HttpApi
           Properties:
             ApiId: !Ref HttpApi
             Path: /scenarios
             Method: GET
-            Auth:
-              Authorizer: NONE
         Weather:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: '/weather/{station}', Method: GET }

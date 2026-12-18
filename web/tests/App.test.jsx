@@ -189,93 +189,14 @@ beforeEach(() => {
   authMock.signOut.mockResolvedValue();
 });
 
-describe("App — Authentication & Session Isolation", () => {
-  it("supports sign-up, confirm, sign-in, saved trips, and clears email on sign-out", async () => {
-    const user = userEvent.setup();
-    authMock.isAuthConfigured.mockReturnValue(true);
-    authMock.signUp.mockResolvedValue({});
-    authMock.confirmSignUp.mockResolvedValue({});
-    authMock.signIn.mockResolvedValueOnce({ accessToken: "tok-a", email: "alice@example.com", sub: "u-a" });
-    apiMock.listTrips.mockResolvedValueOnce({
-      trips: [
-        { tripId: "t-act", status: "ACTIVE", leg1: { train: "12424" }, leg2: { train: "12418" }, transferStn: "CNB", state: "SAFE" },
-        { tripId: "t-end", status: "ENDED", leg1: { train: "11111" }, leg2: { train: "22222" }, transferStn: "CNB", state: "SAFE" }
-      ]
-    });
-
-    render(<App />);
-    expect(screen.getByText("Sign in to Fog Mode")).toBeInTheDocument();
-
-    // Sign up -> Password eye toggle + mismatch check -> Confirm -> Sign in
-    await user.click(screen.getByRole("button", { name: /need an account\? sign up/i }));
-    await user.type(screen.getByLabelText(/email/i), "alice@example.com");
-    const pwInput = screen.getByLabelText("Password");
-    const confirmPwInput = screen.getByLabelText("Confirm Password");
-
-    // Eye button toggles visibility
-    expect(pwInput).toHaveAttribute("type", "password");
-    await user.click(screen.getByRole("button", { name: /^show password$/i }));
-    expect(pwInput).toHaveAttribute("type", "text");
-    await user.click(screen.getByRole("button", { name: /^hide password$/i }));
-    expect(pwInput).toHaveAttribute("type", "password");
-
-    expect(confirmPwInput).toHaveAttribute("type", "password");
-    await user.click(screen.getByRole("button", { name: /show confirm password/i }));
-    expect(confirmPwInput).toHaveAttribute("type", "text");
-    await user.click(screen.getByRole("button", { name: /hide confirm password/i }));
-    expect(confirmPwInput).toHaveAttribute("type", "password");
-
-    // Mismatched confirm password is rejected client-side
-    await user.type(pwInput, "StrongPass1");
-    await user.type(confirmPwInput, "DifferentPass1");
-    await user.click(screen.getByRole("button", { name: /create account/i }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/passwords do not match/i);
-    expect(authMock.signUp).not.toHaveBeenCalled();
-
-    // Matching confirm password proceeds to verification
-    await user.clear(confirmPwInput);
-    await user.type(confirmPwInput, "StrongPass1");
-    await user.click(screen.getByRole("button", { name: /create account/i }));
-    expect(await screen.findByText(/verify your email/i)).toBeInTheDocument();
-
-    await user.type(screen.getByLabelText(/verification code/i), "123456");
-    await user.click(screen.getByRole("button", { name: /confirm email/i }));
-    expect(await screen.findByText(/email verified/i)).toBeInTheDocument();
-
-    await user.type(screen.getByLabelText("Password"), "StrongPass1");
-    await user.click(screen.getByRole("button", { name: /^sign in$/i }));
-
-    // Active saved trip shown; ended trip filtered out
-    expect(await screen.findByText(/12424 → CNB → 12418/)).toBeInTheDocument();
-    expect(screen.queryByText(/11111 → CNB → 22222/)).not.toBeInTheDocument();
-    expect(screen.getByLabelText(/alert email/i)).toHaveValue("alice@example.com");
-
-    // Sign out clears session & email so User B never sees Alice's email
-    await user.click(screen.getByRole("button", { name: /sign out/i }));
-    expect(await screen.findByText("Sign in to Fog Mode")).toBeInTheDocument();
-
-    authMock.signIn.mockResolvedValueOnce({ accessToken: "tok-b", email: "bob@example.com", sub: "u-b" });
-    apiMock.listTrips.mockResolvedValueOnce({ trips: [] });
-    await user.clear(screen.getByLabelText(/email/i));
-    await user.type(screen.getByLabelText(/email/i), "bob@example.com");
-    await user.type(screen.getByLabelText("Password"), "BobPass123");
-    await user.click(screen.getByRole("button", { name: /^sign in$/i }));
-    expect(await screen.findByLabelText(/alert email/i)).toHaveValue("bob@example.com");
-  });
-
-  it("shows Server Offline pill when health check fails and displays sign-in error", async () => {
-    const user = userEvent.setup();
+describe("App — Direct Access & Health Status", () => {
+  it("opens directly into the planner without a login gate and shows Server Offline pill when health check fails", async () => {
     apiMock.health.mockRejectedValue(new Error("down"));
-    authMock.isAuthConfigured.mockReturnValue(true);
-    authMock.signIn.mockRejectedValue(new Error("Incorrect username or password"));
 
     render(<App />);
     expect(await screen.findByText("Server Offline")).toBeInTheDocument();
-
-    await user.type(screen.getByLabelText(/email/i), "bad@example.com");
-    await user.type(screen.getByLabelText("Password"), "WrongPass1");
-    await user.click(screen.getByRole("button", { name: /^sign in$/i }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Incorrect username or password");
+    expect(screen.queryByText("Sign in to Fog Mode")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /live trains/i })).toBeInTheDocument();
   });
 });
 
@@ -290,8 +211,7 @@ describe("App — Live & Demo Journey Creation Forms", () => {
     apiMock.getTrip.mockResolvedValue(makeMultiLegDetail());
 
     render(<App />);
-    expect(await screen.findByText(/local\/unconfigured auth mode/i)).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /live trains/i })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("tab", { name: /live trains/i })).toHaveAttribute("aria-selected", "true");
 
     // Load Train 1
     const loadBtns = screen.getAllByRole("button", { name: /load route/i });

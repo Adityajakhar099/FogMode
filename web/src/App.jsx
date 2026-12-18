@@ -80,9 +80,9 @@ function fmtLiveDelay(d) {
 }
 
 export default function App() {
-  // Authentication state (Cognito public client; tokens kept in sessionStorage only)
-  const authConfigured = isAuthConfigured();
-  const [session, setSession] = useState(() => (authConfigured ? loadSession() : null));
+  // Authentication disabled — open direct access to Journey Planner
+  const authConfigured = false;
+  const [session, setSession] = useState(null);
   const [authView, setAuthView] = useState("signin"); // "signin" | "signup" | "confirm"
   const [authName, setAuthName] = useState("");
   const [authEmail, setAuthEmail] = useState("");
@@ -1042,14 +1042,6 @@ export default function App() {
         </main>
       ) : !trip ? (
         <main className="container">
-          {!authConfigured && (
-            <div className="demo-bar" role="status">
-              <span style={{ fontSize: "0.82rem" }}>
-                <strong>Local/unconfigured auth mode:</strong> <code>VITE_COGNITO_CLIENT_ID</code> is not set in this build.
-                Protected API endpoints require Cognito authentication in production.
-              </span>
-            </div>
-          )}
           {error && (
             <div className="error-box" role="alert">
               {error}
