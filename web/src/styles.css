@@ -2117,3 +2117,387 @@ body.dark-theme {
   background: #161c45;
   border-color: #2e3775;
 }
+
+/* ==========================================================================
+   TABLET (<= 1024px) & MOBILE (<= 680px / <= 400px) RESPONSIVE ENHANCEMENTS
+   Laptop / desktop (> 1024px) remains 100% untouched.
+   ========================================================================== */
+
+@media (max-width: 1024px) {
+  html,
+  body {
+    overflow-x: hidden;
+  }
+
+  .topbar {
+    padding: 12px 20px;
+    gap: 10px;
+  }
+
+  .topbar-left {
+    gap: 18px;
+  }
+
+  .hero-section {
+    padding-top: 32px;
+  }
+
+  .hero-art-wrap {
+    margin-top: -22px;
+  }
+
+  .hero-art-svg {
+    height: 255px;
+  }
+
+  .container {
+    padding: 22px 16px 48px;
+  }
+
+  .split-dashboard {
+    grid-template-columns: minmax(300px, 36%) 1fr;
+  }
+
+  .map-outcome-hud {
+    width: min(320px, calc(100% - 66px));
+  }
+}
+
+@media (max-width: 960px) {
+  .split-dashboard {
+    grid-template-columns: 1fr;
+    height: auto;
+    overflow: visible;
+  }
+
+  .right-map-panel {
+    order: -1;
+    height: 52vh;
+    min-height: 340px;
+  }
+
+  .left-panel {
+    border-right: none;
+    overflow-y: visible;
+    padding: 14px 14px 36px;
+  }
+}
+
+@media (max-width: 680px) {
+  .topbar {
+    padding: 10px 14px;
+    gap: 8px;
+  }
+
+  .topbar-left {
+    width: 100%;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .topbar-right {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+
+  .brand h1 {
+    font-size: 1.15rem;
+  }
+
+  .mode-switch {
+    gap: 14px;
+  }
+
+  .mode-btn {
+    font-size: 0.84rem;
+    padding: 5px 2px;
+  }
+
+  .nav-pill-outline {
+    display: none;
+  }
+
+  .theme-toggle-btn,
+  .pill,
+  .end-journey-btn {
+    font-size: 0.74rem;
+    padding: 5px 10px;
+  }
+
+  .end-journey-btn {
+    margin-left: auto;
+  }
+
+  /* Hero section mobile tuning */
+  .hero-section {
+    padding-top: 24px;
+  }
+
+  .hero-inner {
+    padding: 0 14px;
+  }
+
+  .hero-title {
+    font-size: 1.42rem;
+    letter-spacing: 0.045em;
+    margin-bottom: 8px;
+  }
+
+  .hero-subtitle {
+    font-size: 0.88rem;
+    margin-bottom: 18px;
+    line-height: 1.48;
+  }
+
+  .hero-search-pill {
+    flex-direction: column;
+    border-radius: 18px;
+    padding: 12px 14px;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .hero-pill-divider {
+    width: 100%;
+    height: 1px;
+    margin: 0;
+  }
+
+  .hero-pill-field {
+    width: 100%;
+    padding: 2px 0;
+  }
+
+  .hero-pill-field input {
+    font-size: 16px; /* prevents iOS Safari zoom on focus */
+  }
+
+  .hero-pill-submit {
+    width: 100%;
+    height: 44px;
+  }
+
+  .hero-quick-hint {
+    font-size: 0.74rem;
+    padding: 0 6px;
+  }
+
+  .hero-art-wrap {
+    margin-top: -6px;
+  }
+
+  .hero-art-svg {
+    height: 195px;
+  }
+
+  /* Partner capability strip mobile grid */
+  .partner-strip {
+    padding: 14px 12px;
+  }
+
+  .partner-strip-inner {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
+    justify-items: center;
+  }
+
+  .partner-logo {
+    font-size: 0.7rem;
+    letter-spacing: 0.03em;
+    text-align: center;
+  }
+
+  /* Planner cards & forms mobile */
+  .container {
+    padding: 16px 12px 44px;
+  }
+
+  .step-card,
+  .card {
+    padding: 16px 14px;
+    border-radius: 14px;
+    margin-bottom: 12px;
+  }
+
+  .step-header {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .step-title {
+    font-size: 0.95rem;
+  }
+
+  .inline-input {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .inline-input label {
+    flex: 1 1 auto !important;
+    width: 100%;
+  }
+
+  .inline-input .btn {
+    width: 100%;
+    min-height: 44px;
+  }
+
+  .form-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  input,
+  select {
+    font-size: 16px; /* prevents iOS zoom */
+    padding: 10px 12px;
+    width: 100%;
+  }
+
+  .train-pill-bar,
+  .auto-info-strip {
+    padding: 10px 11px;
+    font-size: 0.81rem;
+    gap: 6px;
+  }
+
+  .btn-lg {
+    padding: 13px 16px;
+    font-size: 0.92rem;
+    min-height: 48px;
+  }
+
+  /* Active Split-Screen Map Dashboard mobile overlays (zero overlap!) */
+  .right-map-panel {
+    height: 50vh;
+    min-height: 320px;
+  }
+
+  .map-controls {
+    top: 10px;
+    right: 10px;
+    left: 52px;
+    max-width: none;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    justify-content: flex-start;
+    padding-bottom: 4px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .map-btn {
+    white-space: nowrap;
+    flex-shrink: 0;
+    padding: 5px 9px;
+    font-size: 0.72rem;
+  }
+
+  .map-outcome-hud {
+    top: 48px;
+    left: 10px;
+    right: 10px;
+    width: auto;
+    padding: 8px 10px;
+  }
+
+  .hud-headline {
+    font-size: 0.78rem;
+  }
+
+  .hud-detail,
+  .hud-meta,
+  .hud-first {
+    font-size: 0.7rem;
+  }
+
+  .map-legend {
+    display: none;
+  }
+
+  .map-demo-overlay {
+    left: 10px;
+    right: 10px;
+    bottom: 8px;
+    justify-content: center;
+    padding: 6px 8px;
+    gap: 5px;
+  }
+
+  .map-demo-overlay .btn-sm {
+    padding: 6px 10px;
+    font-size: 0.74rem;
+  }
+
+  .left-panel {
+    padding: 12px 12px 32px;
+  }
+
+  .risk-banner {
+    padding: 14px 14px !important;
+    gap: 10px;
+  }
+
+  .risk-pct {
+    font-size: 2rem;
+  }
+
+  .compact-card {
+    padding: 12px 12px;
+  }
+
+  .compact-card h3 {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .kv-list {
+    gap: 6px;
+  }
+
+  .kv {
+    padding: 7px 8px;
+  }
+
+  .kv .v {
+    font-size: 0.86rem;
+  }
+
+  .stay-quick-links {
+    flex-direction: column;
+  }
+
+  .stay-book-pill {
+    justify-content: center;
+    padding: 8px 12px;
+    font-size: 0.76rem;
+  }
+
+  .hotel-item,
+  .option-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .fm-loader-card {
+    padding: 18px 16px;
+  }
+}
+
+@media (max-width: 400px) {
+  .hero-title {
+    font-size: 1.24rem;
+  }
+
+  .partner-strip-inner {
+    grid-template-columns: 1fr;
+  }
+
+  .kv-list {
+    grid-template-columns: 1fr;
+  }
+}
