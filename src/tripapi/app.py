@@ -906,7 +906,7 @@ def _create_trip(
         Target={
             "Arn": EVALUATOR_ARN,
             "RoleArn": SCHEDULER_ROLE_ARN,
-            "Input": json.dumps({"tripId": trip_id}),
+            "Input": json.dumps({"tripId": trip_id, "trigger": "scheduled"}),
             "RetryPolicy": {"MaximumRetryAttempts": 2},
         },
     )
@@ -916,7 +916,7 @@ def _create_trip(
         sub_status = _ensure_email_subscription(email, trip_id)
 
     # Run initial evaluation immediately so the UI gets its first risk number right away
-    first_eval = _invoke_evaluator(trip_id)
+    first_eval = _invoke_evaluator(trip_id, trigger="creation")
     return _resp(201, {"tripId": trip_id, "subscriptionStatus": sub_status, "initial": first_eval})
 
 
@@ -925,11 +925,11 @@ def _ensure_email_subscription(email: str, trip_id: str) -> str:
     return ensure_email_subscription(sns, ALERT_TOPIC_ARN, email, trip_id, _max_sns_trips_per_email())
 
 
-def _invoke_evaluator(trip_id: str) -> Dict[str, Any]:
+def _invoke_evaluator(trip_id: str, trigger: str = "scheduled") -> Dict[str, Any]:
     res = lam.invoke(
         FunctionName=EVALUATOR_ARN,
         InvocationType="RequestResponse",
-        Payload=json.dumps({"tripId": trip_id}).encode("utf-8"),
+        Payload=json.dumps({"tripId": trip_id, "trigger": trigger}).encode("utf-8"),
     )
     payload = res["Payload"].read().decode("utf-8")
     return json.loads(payload) if payload else {}
@@ -1039,6 +1039,12 @@ def _fetch_latest_snapshots(trip_id: str) -> list:
             break
         seen_keys.add(key_sig)
     snaps.reverse()
+    # Defense-in-depth: never expose internal pseudonymous ownerIdHash in HTTP snapshot payloads.
+    for s in snaps:
+        if isinstance(s, dict):
+            s.pop("ownerIdHash", None)
+            if isinstance(s.get("prospective"), dict):
+                s["prospective"] = {k: v for k, v in s["prospective"].items() if k != "ownerIdHash"}
     return snaps
 
 
@@ -1133,7 +1139,7 @@ def _tick_trip_route(trip_id: str, user_id: Optional[str] = None) -> Dict[str, A
         return _resp(404, {"error": "Trip not found"})
     if not _is_owner(t, user_id):
         return _resp(403, {"error": "Forbidden"})
-    res = _invoke_evaluator(trip_id)
+    res = _invoke_evaluator(trip_id, trigger="manual")
     return _resp(200, res)
 
 

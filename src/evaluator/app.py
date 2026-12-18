@@ -15,6 +15,7 @@ from botocore.exceptions import ClientError
 
 from common.fogmode_risk import (
     DataStatus,
+    MODEL_VERSION,
     Report,
     STALE_THRESHOLD_MIN,
     TrainStatus,
@@ -30,6 +31,11 @@ from common.fogmode_risk import (
     should_alert,
 )
 from common.messages import render_alert
+from common.prospective import (
+    build_prediction_snapshot,
+    build_transfer_prediction,
+    should_capture_snapshot,
+)
 from common.providers import get_provider
 from common.recommend import recommend_services
 from common.sns_filters import remove_trip_from_email_subscription
@@ -469,6 +475,7 @@ def _detect_platform_changes(
 
 def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     trip_id = event["tripId"]
+    trigger = str(event.get("trigger") or "scheduled").strip().lower()
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t or t.get("status") != "ACTIVE":
         _stop_schedule(trip_id)
@@ -581,7 +588,134 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 return {"tripId": trip_id, "conflict": True}
             raise
-        return {"tripId": trip_id, "noData": True, "state": safe_state}
+        nodata_snap_written = False
+        if trigger == "creation":
+            # Record an explicit unavailable-data creation snapshot (all transfers) so validation never misses creation baseline.
+            origin_ep = _fl(t.get("originEpoch"), now_epoch)
+            nd_legs = t.get("legs") if isinstance(t.get("legs"), list) else []
+            nd_transfers = t.get("transfers") if isinstance(t.get("transfers"), list) else []
+            nd_preds: List[Dict[str, Any]] = []
+            if len(nd_legs) >= 3 and len(nd_transfers) >= len(nd_legs) - 1:
+                for nd_i, nd_tm in enumerate(nd_transfers):
+                    lf = nd_legs[nd_i]
+                    lt = nd_legs[nd_i + 1]
+                    nd_preds.append(
+                        build_transfer_prediction(
+                            transfer_index=nd_i,
+                            from_leg={"train": lf.get("train"), "date": str(lf.get("date") or leg1_date)},
+                            to_leg={"train": lt.get("train"), "date": str(lt.get("date") or leg2_date)},
+                            station=str(nd_tm.get("station", transfer_stn_str)),
+                            dest_stn=nd_tm.get("destStn", dest_stn_str if nd_i == 0 else None),
+                            gap_min=_fl(nd_tm.get("gapMin", t.get("gapMin"))),
+                            mct_min=_fl(nd_tm.get("mctMin", t.get("mctMin"))),
+                            arr_min_of_day=_fl(nd_tm.get("arrMinOfDay", t.get("arrMinOfDay") if nd_i == 0 else None)),
+                            dep_min_of_day=_fl(nd_tm.get("depMinOfDay", t.get("depMinOfDay") if nd_i == 0 else None)),
+                            assessment=None,
+                            state=safe_state,
+                            risk_score=None,
+                            risk_score_range=None,
+                            uncertainty_level="INSUFFICIENT_DATA",
+                            confidence="UNAVAILABLE",
+                            now_epoch=now_epoch,
+                            now_min=now_min,
+                            origin_epoch=origin_ep,
+                            weather_in=None,
+                            weather_out=None,
+                            rep_in=rep1 if nd_i == 0 else None,
+                            rep_out=rep2 if nd_i == 0 else None,
+                            use_live_weather=bool(t.get("useLiveWeather", False)),
+                            fallback_fog=str(t.get("fog", "dense")),
+                        )
+                    )
+            else:
+                nd_preds.append(
+                    build_transfer_prediction(
+                        transfer_index=0,
+                        from_leg={"train": t["leg1"]["train"], "date": leg1_date},
+                        to_leg={"train": t["leg2"]["train"], "date": leg2_date},
+                        station=transfer_stn_str,
+                        dest_stn=dest_stn_str,
+                        gap_min=_fl(t.get("gapMin")),
+                        mct_min=_fl(t.get("mctMin")),
+                        arr_min_of_day=_fl(t.get("arrMinOfDay")),
+                        dep_min_of_day=_fl(t.get("depMinOfDay")),
+                        assessment=None,
+                        state=safe_state,
+                        risk_score=None,
+                        risk_score_range=None,
+                        uncertainty_level="INSUFFICIENT_DATA",
+                        confidence="UNAVAILABLE",
+                        now_epoch=now_epoch,
+                        now_min=now_min,
+                        origin_epoch=origin_ep,
+                        weather_in=None,
+                        weather_out=None,
+                        rep_in=rep1,
+                        rep_out=rep2,
+                        use_live_weather=bool(t.get("useLiveWeather", False)),
+                        fallback_fog=str(t.get("fog", "dense")),
+                    )
+                )
+            env0 = build_prediction_snapshot(
+                trip=t,
+                now_epoch=now_epoch,
+                now_min=now_min,
+                trigger="creation",
+                transfer_predictions=nd_preds,
+                overall_state=safe_state,
+                overall_risk_score=None,
+                model_version=MODEL_VERSION,
+            )
+            snap_ts0 = int(now_epoch * 1000)
+            try:
+                SNAPS.put_item(
+                    Item=_dec(
+                        {
+                            "tripId": trip_id,
+                            "ts": snap_ts0,
+                            "nowMin": round(now_min, 1),
+                            "delayMin": None,
+                            "mu": None,
+                            "sigma": None,
+                            "muConn": None,
+                            "sigmaConn": None,
+                            "p": None,
+                            "riskScore": None,
+                            "riskScoreRange": None,
+                            "isCalibratedProbability": False,
+                            "uncertaintyLevel": "INSUFFICIENT_DATA",
+                            "confidence": "UNAVAILABLE",
+                            "uncertaintyReasons": ["no_reports_available"],
+                            "state": safe_state,
+                            "alert": False,
+                            "why": "creation_no_data",
+                            "source": "none",
+                            "kind": "unavailable",
+                            "schemaVersion": env0["schemaVersion"],
+                            "modelVersion": env0["modelVersion"],
+                            "snapshotId": env0["snapshotId"],
+                            "contentSha256": env0["contentSha256"],
+                            "dedupHash": env0["dedupHash"],
+                            "recordKind": env0["recordKind"],
+                            "immutable": True,
+                            "trigger": "creation",
+                            "predictedAtUtc": env0["predictedAtUtc"],
+                            "predictedAtEpoch": env0["predictedAtEpoch"],
+                            "ownerIdHash": env0["ownerIdHash"],
+                            "isSimulated": env0["isSimulated"],
+                            "isEligibleForValidation": False,
+                            "retentionDays": env0["retentionDays"],
+                            "prospective": env0,
+                            "ttl": env0["ttl"],
+                        }
+                    ),
+                    ConditionExpression="attribute_not_exists(tripId) AND attribute_not_exists(ts)",
+                )
+                nodata_snap_written = True
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    print(json.dumps({"level": "ERROR", "msg": "snapshot_put_failed", "tripId": trip_id, "err": exc.response["Error"]["Code"]}))
+        return {"tripId": trip_id, "noData": True, "state": safe_state, "snapshotWritten": nodata_snap_written}
 
     legs_cfg = t.get("legs") if isinstance(t.get("legs"), list) else []
     transfers_cfg = t.get("transfers") if isinstance(t.get("transfers"), list) else []
@@ -765,6 +899,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 "weather_is_partial": False,
                 "from_leg": legs_cfg[0],
                 "to_leg": legs_cfg[1],
+                "rep_in": rep1,
+                "rep_out": rep2,
                 "station": transfer_stn_str,
                 "dest": dest_stn_str,
                 "has_data": not t0_no_data,
@@ -841,6 +977,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                         "weather_is_partial": False,
                         "from_leg": l_from,
                         "to_leg": l_to,
+                        "rep_in": r_from,
+                        "rep_out": r_to,
                         "station": tr_s,
                         "dest": tr_dest,
                         "has_data": False,
@@ -896,6 +1034,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                     "weather_is_partial": bool(use_live_weather and tr_weather.get("isPartial")),
                     "from_leg": l_from,
                     "to_leg": l_to,
+                    "rep_in": r_from,
+                    "rep_out": r_to,
                     "station": tr_s,
                     "dest": tr_dest,
                     "has_data": True,
@@ -1229,6 +1369,110 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             }
         )
 
+    # Build immutable prospective prediction snapshot envelope (zero PII, zero post-run leakage)
+    origin_ep = _fl(t.get("originEpoch"), now_epoch)
+    transfer_predictions: List[Dict[str, Any]] = []
+    if is_multi_leg and transfer_contexts:
+        for ctx in transfer_contexts:
+            c_idx = int(ctx["idx"])
+            c_meta = ctx.get("meta") or {}
+            c_a = ctx.get("assessment")
+            c_from = ctx["from_leg"]
+            c_to = ctx["to_leg"]
+            c_range = (
+                [round(c_a.risk_score_range[0], 4), round(c_a.risk_score_range[1], 4)]
+                if (c_a is not None and c_a.risk_score_range is not None)
+                else None
+            )
+            transfer_predictions.append(
+                build_transfer_prediction(
+                    transfer_index=c_idx,
+                    from_leg={"train": c_from.get("train"), "date": str(c_from.get("date") or leg1_date)},
+                    to_leg={"train": c_to.get("train"), "date": str(c_to.get("date") or leg2_date)},
+                    station=str(ctx["station"]),
+                    dest_stn=ctx.get("dest"),
+                    gap_min=_fl(c_meta.get("gapMin", t.get("gapMin"))),
+                    mct_min=_fl(c_meta.get("mctMin", t.get("mctMin"))),
+                    arr_min_of_day=_fl(c_meta.get("arrMinOfDay", t.get("arrMinOfDay") if c_idx == 0 else None)),
+                    dep_min_of_day=_fl(c_meta.get("depMinOfDay", t.get("depMinOfDay") if c_idx == 0 else None)),
+                    assessment=c_a,
+                    state=str(ctx["state"]),
+                    risk_score=ctx.get("p"),
+                    risk_score_range=c_range,
+                    uncertainty_level=str(uncertainty_level if c_idx == 0 else (c_a.uncertainty_level if c_a is not None else "INSUFFICIENT_DATA")),
+                    confidence=str(confidence if c_idx == 0 else (c_a.confidence if c_a is not None else "UNAVAILABLE")),
+                    now_epoch=now_epoch,
+                    now_min=now_min,
+                    origin_epoch=origin_ep,
+                    weather_in=weather if c_idx == 0 else ctx.get("weather"),
+                    weather_out=weather_leg2 if c_idx == 0 else ctx.get("weather"),
+                    rep_in=ctx.get("rep_in"),
+                    rep_out=ctx.get("rep_out"),
+                    use_live_weather=use_live_weather,
+                    fallback_fog=fallback_fog,
+                )
+            )
+    else:
+        transfer_predictions.append(
+            build_transfer_prediction(
+                transfer_index=0,
+                from_leg={"train": t["leg1"]["train"], "date": leg1_date},
+                to_leg={"train": t["leg2"]["train"], "date": leg2_date},
+                station=transfer_stn_str,
+                dest_stn=dest_stn_str,
+                gap_min=_fl(t.get("gapMin")),
+                mct_min=_fl(t.get("mctMin")),
+                arr_min_of_day=_fl(t.get("arrMinOfDay")),
+                dep_min_of_day=_fl(t.get("depMinOfDay")),
+                assessment=assessment,
+                state=state,
+                risk_score=p,
+                risk_score_range=score_range,
+                uncertainty_level=uncertainty_level,
+                confidence=confidence,
+                now_epoch=now_epoch,
+                now_min=now_min,
+                origin_epoch=origin_ep,
+                weather_in=weather,
+                weather_out=weather_leg2,
+                rep_in=rep1,
+                rep_out=rep2,
+                use_live_weather=use_live_weather,
+                fallback_fog=fallback_fog,
+            )
+        )
+
+    prospective_env = build_prediction_snapshot(
+        trip=t,
+        now_epoch=now_epoch,
+        now_min=now_min,
+        trigger="alert" if (alert and trigger == "scheduled") else trigger,
+        transfer_predictions=transfer_predictions,
+        overall_state=overall_state,
+        overall_risk_score=overall_risk_score,
+        model_version=MODEL_VERSION,
+    )
+    should_write_snap, snap_reason = should_capture_snapshot(
+        trigger=trigger,
+        alert=alert,
+        now_epoch=now_epoch,
+        last_snapshot_epoch=_fl(t.get("lastSnapshotEpoch")),
+        dedup_hash=prospective_env["dedupHash"],
+        last_dedup_hash=str(t["lastSnapshotHash"]) if t.get("lastSnapshotHash") else None,
+    )
+    raw_snap_ts = int(now_epoch * 1000)
+    prev_snap_ts = int(t["lastSnapshotTs"]) if t.get("lastSnapshotTs") is not None else None
+    if should_write_snap and prev_snap_ts is not None and raw_snap_ts <= prev_snap_ts and snap_reason != "duplicate_within_interval":
+        snap_ts = prev_snap_ts + 1
+        # Keep snapshotId aligned with bumped sort key (snapshotId is excluded from contentSha256).
+        prospective_env["snapshotId"] = f"{trip_id}#{snap_ts}#{prospective_env['contentSha256'][:12]}"
+    else:
+        snap_ts = raw_snap_ts
+    if should_write_snap:
+        upd["lastSnapshotEpoch"] = round(now_epoch, 3)
+        upd["lastSnapshotHash"] = prospective_env["dedupHash"]
+        upd["lastSnapshotTs"] = snap_ts
+
     # CLAIM-BEFORE-SEND: commit state with optimistic locking BEFORE publishing SNS
     try:
         TRIPS.update_item(
@@ -1245,46 +1489,77 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             return {"tripId": trip_id, "conflict": True}
         raise
 
-    # Persist evaluation snapshot for chart & history (3-day TTL)
+    # Persist immutable evaluation + prospective prediction snapshot (configurable TTL, default 180 days)
     leg1_delay_rounded = _round_opt(assessment.leg1.last_delay_min, 1)
-    SNAPS.put_item(
-        Item=_dec(
-            {
-                "tripId": trip_id,
-                "ts": int(now_epoch * 1000),
-                "nowMin": round(now_min, 1),
-                "delayMin": leg1_delay_rounded,
-                "mu": round(mu1, 1) if mu1 is not None else None,
-                "sigma": round(sd1, 1) if sd1 is not None else None,
-                "muConn": _round_opt(mu2, 1),
-                "sigmaConn": _round_opt(sd2, 1),
-                **model_components,
-                "p": score_rounded,
-                "riskScore": score_rounded,
-                "riskScoreRange": score_range,
-                "isCalibratedProbability": assessment.is_calibrated_probability,
-                "uncertaintyLevel": uncertainty_level,
-                "confidence": confidence,
-                "uncertaintyReasons": uncertainty_reasons,
-                "weatherIsPartial": weather_is_partial,
-                "leg1Status": assessment.leg1.operational_status,
-                "leg2Status": assessment.leg2.operational_status,
-                "leg1DataStatus": assessment.leg1.data_status,
-                "leg2DataStatus": assessment.leg2.data_status,
-                "disruptionReason": effective_disruption if (is_multi_leg and alert) else assessment.disruption_reason,
-                "state": effective_state if (is_multi_leg and alert) else state,
-                "staleMin": round(stale_combined, 1) if stale_combined is not None else None,
-                "staleMinLeg1": round(assessment.stale_min_leg1, 1) if assessment.stale_min_leg1 is not None else None,
-                "staleMinLeg2": round(assessment.stale_min_leg2, 1) if assessment.stale_min_leg2 is not None else None,
-                "alert": alert,
-                "why": why,
-                **({"platformChanges": new_platform_changes} if new_platform_changes else {}),
-                "source": data_source,
-                "kind": data_kind,
-                "ttl": int(now_epoch) + 3 * 86400,
-            }
-        )
-    )
+    snapshot_written = False
+    snapshot_skipped_reason: Optional[str] = None if should_write_snap else snap_reason
+    if should_write_snap:
+        snap_item: Dict[str, Any] = {
+            "tripId": trip_id,
+            "ts": snap_ts,
+            "nowMin": round(now_min, 1),
+            "delayMin": leg1_delay_rounded,
+            "mu": round(mu1, 1) if mu1 is not None else None,
+            "sigma": round(sd1, 1) if sd1 is not None else None,
+            "muConn": _round_opt(mu2, 1),
+            "sigmaConn": _round_opt(sd2, 1),
+            **model_components,
+            "p": score_rounded,
+            "riskScore": score_rounded,
+            "riskScoreRange": score_range,
+            "isCalibratedProbability": assessment.is_calibrated_probability,
+            "uncertaintyLevel": uncertainty_level,
+            "confidence": confidence,
+            "uncertaintyReasons": uncertainty_reasons,
+            "weatherIsPartial": weather_is_partial,
+            "leg1Status": assessment.leg1.operational_status,
+            "leg2Status": assessment.leg2.operational_status,
+            "leg1DataStatus": assessment.leg1.data_status,
+            "leg2DataStatus": assessment.leg2.data_status,
+            "disruptionReason": effective_disruption if (is_multi_leg and alert) else assessment.disruption_reason,
+            "state": effective_state if (is_multi_leg and alert) else state,
+            "staleMin": round(stale_combined, 1) if stale_combined is not None else None,
+            "staleMinLeg1": round(assessment.stale_min_leg1, 1) if assessment.stale_min_leg1 is not None else None,
+            "staleMinLeg2": round(assessment.stale_min_leg2, 1) if assessment.stale_min_leg2 is not None else None,
+            "alert": alert,
+            "why": why,
+            **({"platformChanges": new_platform_changes} if new_platform_changes else {}),
+            "source": data_source,
+            "kind": data_kind,
+            # Phase 6D.5 prospective validation metadata (additive; strictly immutable)
+            "schemaVersion": prospective_env["schemaVersion"],
+            "modelVersion": prospective_env["modelVersion"],
+            "snapshotId": prospective_env["snapshotId"],
+            "contentSha256": prospective_env["contentSha256"],
+            "dedupHash": prospective_env["dedupHash"],
+            "recordKind": prospective_env["recordKind"],
+            "immutable": True,
+            "trigger": prospective_env["trigger"],
+            "captureReason": snap_reason,
+            "predictedAtUtc": prospective_env["predictedAtUtc"],
+            "predictedAtEpoch": prospective_env["predictedAtEpoch"],
+            "ownerIdHash": prospective_env["ownerIdHash"],
+            "isSimulated": prospective_env["isSimulated"],
+            "isEligibleForValidation": prospective_env["isEligibleForValidation"],
+            "retentionDays": prospective_env["retentionDays"],
+            "prospective": prospective_env,
+            "ttl": prospective_env["ttl"],
+        }
+        try:
+            SNAPS.put_item(
+                Item=_dec(snap_item),
+                ConditionExpression="attribute_not_exists(tripId) AND attribute_not_exists(ts)",
+            )
+            snapshot_written = True
+        except ClientError as exc:
+            snapshot_written = False
+            err_code = exc.response["Error"]["Code"]
+            if err_code == "ConditionalCheckFailedException":
+                snapshot_skipped_reason = "already_exists"
+            else:
+                # Never drop a committed passenger SNS alert because of a transient snapshot write error.
+                snapshot_skipped_reason = "write_failed"
+                print(json.dumps({"level": "ERROR", "msg": "snapshot_put_failed", "tripId": trip_id, "err": err_code}))
 
     alert_delivered = False
     if alert:
@@ -1436,5 +1711,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "overallState": overall_state,
         "overallRiskScore": overall_risk_score,
         "overallRiskKind": overall_risk_kind,
+        "modelVersion": MODEL_VERSION,
+        "snapshotWritten": snapshot_written,
+        "snapshotId": prospective_env["snapshotId"] if snapshot_written else None,
+        "snapshotRetentionDays": prospective_env["retentionDays"],
+        **({"snapshotSkippedReason": snapshot_skipped_reason} if snapshot_skipped_reason else {}),
         **({"platformChanges": new_platform_changes} if new_platform_changes else {}),
     }

@@ -83,6 +83,9 @@ from enum import Enum
 from math import erf, isfinite, sqrt
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# Semantic version of the risk-engine logic (metadata only; recorded on every prospective snapshot).
+MODEL_VERSION = "fogmode-risk-3.5.0"
+
 # Uncalibrated heuristic presets (not derived from historical railway data).
 FOG_PRESETS = {
     #             drift g  base s0  running-a  stale-b  max-rec-rate r  max-rec-total (min)

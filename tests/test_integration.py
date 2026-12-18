@@ -63,7 +63,17 @@ class FakeDynamoTable:
     def put_item(self, Item: Dict[str, Any], ConditionExpression: str | None = None) -> Dict[str, Any]:
         _validate_ddb_value(Item)
         pk = self._pk(Item)
-        if ConditionExpression == f"attribute_not_exists({self.key_name})" and pk in self.items:
+        cond_no_exist = (
+            ConditionExpression == f"attribute_not_exists({self.key_name})"
+            or (
+                self.sort_key is not None
+                and ConditionExpression in (
+                    f"attribute_not_exists({self.sort_key})",
+                    f"attribute_not_exists({self.key_name}) AND attribute_not_exists({self.sort_key})",
+                )
+            )
+        )
+        if cond_no_exist and pk in self.items:
             raise ClientError(
                 {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Exists"}},
                 "PutItem",

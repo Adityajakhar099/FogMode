@@ -6,6 +6,18 @@ Parameters:
   AlertEmail:
     Type: String
     Description: Admin email for CloudWatch ops alarms
+  SnapshotRetentionDays:
+    Type: Number
+    Default: 180
+    MinValue: 1
+    MaxValue: 3650
+    Description: Retention period (days) for immutable prospective prediction snapshots in SnapshotsTable
+  SnapshotIntervalMinutes:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 1440
+    Description: Minimum interval (minutes) between identical scheduled prediction snapshots
 
 Globals:
   Function:
@@ -21,6 +33,8 @@ Globals:
         TIMETABLE_TABLE: !Ref TimetableTable
         ALERT_TOPIC_ARN: !Ref AlertTopic
         RAILRADAR_SSM_PARAM: /fogmode/railradar_api_key
+        SNAPSHOT_RETENTION_DAYS: !Ref SnapshotRetentionDays
+        SNAPSHOT_INTERVAL_MIN: !Ref SnapshotIntervalMinutes
 
 Resources:
   FogModeUserPool:
@@ -195,8 +209,14 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref TripsTable
-        - DynamoDBCrudPolicy:
-            TableName: !Ref SnapshotsTable
+        - Statement:
+            - Effect: Allow
+              # Append-only IAM policy on SnapshotsTable (no UpdateItem/DeleteItem) to enforce immutability.
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt SnapshotsTable.Arn
         - DynamoDBReadPolicy:
             TableName: !Ref TimetableTable
         - SNSPublishMessagePolicy:

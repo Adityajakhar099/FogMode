@@ -25,3 +25,7 @@ web/.env.local
 Thumbs.db
 .vscode/
 .idea/
+
+# Phase 6D offline historical validation data & generated reports (never commit)
+data/historical/
+reports/historical_validation/
