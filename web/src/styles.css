@@ -3714,3 +3714,417 @@ body.dark-theme {
     width: 100%;
   }
 }
+
+/* ==========================================================================
+   4-CHAPTER ARTISTIC STORYBOARD + ZERO-OVERLAY MAP + DOCKED LEFT CONTROLS
+   ========================================================================== */
+
+.dash-hero-stage {
+  grid-template-columns: 420px minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+
+.dash-hero-left {
+  gap: 12px;
+}
+
+.dash-left-train {
+  margin-bottom: 0;
+  border-radius: 16px;
+  padding: 13px 15px;
+}
+
+.dash-hero-right {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* 100% Clean, Overlay-Free Interactive Map + Footer Legend */
+.map-shell-clean {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+}
+
+.map-shell-clean .leaflet-canvas {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.map-footer-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 9px 16px;
+  background: var(--card);
+  border-top: 1px solid var(--line);
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.map-footer-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Docked Map Status, Focus Buttons & Demo Simulator Controls (Left Rail) */
+.dash-map-dock {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 13px 14px;
+  box-shadow: 0 10px 26px rgba(40, 45, 117, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dash-dock-status {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border-left: 4px solid var(--indigo);
+  background: var(--strip-bg);
+}
+
+.dash-dock-status.dock-tone-safe {
+  border-left-color: #16a34a;
+  background: #f0fdf4;
+}
+
+.dash-dock-status.dock-tone-warn {
+  border-left-color: #d97706;
+  background: #fffbeb;
+}
+
+.dash-dock-status.dock-tone-danger {
+  border-left-color: #f22c66;
+  background: #fff1f5;
+}
+
+.dash-dock-status-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.dash-dock-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  background: #282d75;
+  color: #ffffff;
+}
+
+.dock-tone-safe .dash-dock-badge { background: #16a34a; }
+.dock-tone-warn .dash-dock-badge { background: #d97706; }
+.dock-tone-danger .dash-dock-badge { background: #f22c66; }
+
+.dash-dock-clock {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.dash-dock-headline {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--navy);
+  line-height: 1.32;
+}
+
+.dash-dock-clocks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 5px;
+  font-size: 0.73rem;
+  color: var(--text);
+}
+
+.dash-dock-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--strip-bg);
+  color: var(--navy);
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.16s ease, background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.dock-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.dock-btn.active {
+  background: #282d75;
+  color: #ffffff;
+  border-color: #282d75;
+}
+
+.dock-btn.rail-on {
+  background: #fff1f5;
+  color: #be123c;
+  border-color: rgba(242, 44, 102, 0.45);
+}
+
+.dash-dock-demo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.dash-dock-demo-clock {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--navy);
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--strip-bg);
+  border: 1px solid var(--line);
+}
+
+.dash-alert-scroll {
+  max-height: 175px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+/* Panoramic Chapter Cards (Chapters 2 & 3) */
+.dash-chapter-card {
+  background: linear-gradient(155deg, #ffffff 0%, #f8f6fe 100%);
+  border: 1px solid #e4e0f5;
+  border-radius: 26px;
+  padding: 24px 26px;
+  box-shadow: 0 16px 42px rgba(40, 45, 117, 0.07);
+}
+
+.dash-chapter-card.stay-card-danger {
+  border-color: rgba(242, 44, 102, 0.42);
+  background: linear-gradient(155deg, #ffffff 0%, #fff6f9 100%);
+}
+
+.dash-chapter-card.stay-card-warn {
+  border-color: rgba(245, 158, 11, 0.46);
+  background: linear-gradient(155deg, #ffffff 0%, #fffbf2 100%);
+}
+
+.art-pano-wrap {
+  width: 100%;
+  border-radius: 20px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--art-sky-top);
+  box-shadow: 0 12px 30px rgba(40, 45, 117, 0.1);
+}
+
+.art-pano-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Selected Platform Backup Card */
+.dash-backup-card {
+  cursor: pointer;
+}
+
+.dash-backup-card.is-selected {
+  border-color: var(--accent);
+  border-top-color: var(--accent);
+  box-shadow: 0 16px 34px rgba(242, 44, 102, 0.15);
+  background: linear-gradient(160deg, #ffffff 0%, #fff4f8 100%);
+  transform: translateY(-2px);
+}
+
+.dash-pf-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  background: #ece9f8;
+  color: #282d75;
+}
+
+.dash-pf-chip.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.dash-lounge-body {
+  margin-top: 16px;
+}
+
+/* Dark Mode Overrides for 4-Chapter Storyboard & Docked Controls */
+[data-theme="dark"] .map-footer-legend {
+  background: #141a44;
+  border-top-color: #2a3370;
+  color: #e6e9ff;
+}
+
+[data-theme="dark"] .dash-map-dock {
+  background: #161c45;
+  border-color: #293169;
+  box-shadow: 0 14px 34px rgba(4, 6, 26, 0.42);
+}
+
+[data-theme="dark"] .dash-dock-status {
+  background: rgba(16, 21, 56, 0.85);
+}
+
+[data-theme="dark"] .dash-dock-status.dock-tone-safe {
+  background: rgba(22, 163, 74, 0.16);
+}
+
+[data-theme="dark"] .dash-dock-status.dock-tone-warn {
+  background: rgba(217, 119, 6, 0.18);
+}
+
+[data-theme="dark"] .dash-dock-status.dock-tone-danger {
+  background: rgba(242, 44, 102, 0.18);
+}
+
+[data-theme="dark"] .dash-dock-headline {
+  color: #f4f5ff;
+}
+
+[data-theme="dark"] .dash-dock-clocks {
+  color: #d3d8fa;
+}
+
+[data-theme="dark"] .dock-btn {
+  background: #12173b;
+  border-color: #2e3775;
+  color: #e6e9ff;
+}
+
+[data-theme="dark"] .dock-btn:hover {
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+[data-theme="dark"] .dock-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+
+[data-theme="dark"] .dock-btn.rail-on {
+  background: rgba(242, 44, 102, 0.22);
+  color: #fda4af;
+  border-color: rgba(242, 44, 102, 0.52);
+}
+
+[data-theme="dark"] .dash-dock-demo {
+  border-top-color: #2c3573;
+}
+
+[data-theme="dark"] .dash-dock-demo-clock {
+  background: #12173b;
+  border-color: #2e3775;
+  color: #f1f2ff;
+}
+
+[data-theme="dark"] .dash-chapter-card {
+  background: linear-gradient(155deg, #171e4c 0%, #12173d 100%);
+  border-color: #2d3674;
+  box-shadow: 0 18px 44px rgba(4, 6, 26, 0.45);
+}
+
+[data-theme="dark"] .dash-chapter-card.stay-card-danger {
+  border-color: rgba(242, 44, 102, 0.55);
+  background: linear-gradient(155deg, #211948 0%, #15183e 100%);
+}
+
+[data-theme="dark"] .dash-chapter-card.stay-card-warn {
+  border-color: rgba(251, 191, 36, 0.48);
+  background: linear-gradient(155deg, #211f47 0%, #15193d 100%);
+}
+
+[data-theme="dark"] .art-pano-wrap {
+  border-color: #313b7c;
+  box-shadow: 0 14px 34px rgba(4, 6, 26, 0.48);
+}
+
+[data-theme="dark"] .dash-backup-card.is-selected {
+  border-color: var(--accent);
+  border-top-color: var(--accent);
+  background: linear-gradient(160deg, #221d56 0%, #171a48 100%);
+  box-shadow: 0 16px 36px rgba(242, 44, 102, 0.24);
+}
+
+[data-theme="dark"] .dash-pf-chip {
+  background: #232b66;
+  color: #e2e5ff;
+}
+
+[data-theme="dark"] .dash-pf-chip.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+/* Responsive Polish for 4-Chapter Storyboard (Tablet & Mobile) */
+@media (max-width: 1120px) {
+  .dash-hero-stage {
+    grid-template-columns: 375px minmax(0, 1fr);
+    gap: 16px;
+  }
+}
+
+@media (max-width: 920px) {
+  .dash-hero-stage {
+    grid-template-columns: 1fr;
+  }
+
+  .dash-chapter-card {
+    padding: 18px 16px;
+    border-radius: 20px;
+  }
+}
+
+@media (max-width: 680px) {
+  .dash-chapter-card {
+    padding: 15px 13px;
+    border-radius: 18px;
+  }
+
+  .map-footer-legend {
+    padding: 8px 10px;
+    font-size: 0.69rem;
+    gap: 6px 10px;
+  }
+}

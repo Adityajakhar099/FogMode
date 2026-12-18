@@ -1,7 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { Compass, Layers, LocateFixed, Train } from "lucide-react";
 import { escapeHtml, fmtClock } from "./helpers";
 
 const DEMO_CORRIDOR_ORDER = ["NDLS", "GZB", "ALJN", "TDL", "ETW", "CNB", "LKO", "PRYJ", "BSB", "DDU", "PNBE"];
@@ -90,12 +89,21 @@ function fmtMinOfDay(mins) {
   return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
 
-export default function JourneyMap({ trip, stations, options = [], hotels = [], isSim, focusTarget, focusSeq }) {
+export default function JourneyMap({
+  trip,
+  stations,
+  options = [],
+  hotels = [],
+  isSim,
+  focusTarget,
+  focusSeq,
+  showRailOverlay = true,
+  onOutcomeChange
+}) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const layersRef = useRef(null);
   const railTileRef = useRef(null);
-  const [showRailOverlay, setShowRailOverlay] = useState(true);
 
   const weatherByCode = useMemo(() => {
     const m = {};
@@ -601,74 +609,16 @@ export default function JourneyMap({ trip, stations, options = [], hotels = [], 
     if (focusTarget === "inter" && geo.interStop) map.flyTo([geo.interStop.lat, geo.interStop.lon], 10, { duration: 0.7 });
   }, [focusTarget, focusSeq]);
 
-  const { outcome } = geo;
-  const topBackup = options?.[0];
+  useEffect(() => {
+    if (typeof onOutcomeChange === "function") {
+      onOutcomeChange(geo.outcome);
+    }
+  }, [geo.outcome, onOutcomeChange]);
 
   return (
-    <div className="map-shell">
+    <div className="map-shell map-shell-clean">
       <div ref={containerRef} className="leaflet-canvas" />
-
-      {/* SLIM, DECLUTTERED INTERCHANGE OUTCOME PILL (Top-Left of Map) */}
-      <div className={`map-outcome-hud map-hud-slim hud-${outcome.tone}`}>
-        <div className="hud-top">
-          <span className="hud-badge">{outcome.badge}</span>
-          {isSim && <span className="hud-clock">Clock {fmtClock(trip?.simNowMin)}</span>}
-        </div>
-        <div className="hud-headline">{outcome.headline}</div>
-        <div className="hud-meta">
-          <span>🚆 T1: <strong>{outcome.t1Clock}</strong></span>
-          <span>🚆 T2: <strong>{outcome.t2Clock}</strong></span>
-        </div>
-        {outcome.code === "MISSED" && topBackup && (
-          <div className="hud-backup">
-            Next Backup: <strong>{topBackup.depLabel} · {topBackup.train} {topBackup.name}</strong>
-          </div>
-        )}
-      </div>
-
-      {/* Floating Focus Toolbar */}
-      <div className="map-controls">
-        <button type="button" className="map-btn" onClick={fitAll}>
-          <Compass size={14} /> Whole Route
-        </button>
-        {geo.pos1 && (
-          <button
-            type="button"
-            className="map-btn blue"
-            onClick={() => mapRef.current?.flyTo(geo.pos1, 9, { duration: 0.7 })}
-          >
-            <Train size={14} /> Train 1
-          </button>
-        )}
-        {geo.interStop && (
-          <button
-            type="button"
-            className="map-btn orange"
-            onClick={() => mapRef.current?.flyTo([geo.interStop.lat, geo.interStop.lon], 10, { duration: 0.7 })}
-          >
-            <LocateFixed size={14} /> Interchange ({geo.transfer})
-          </button>
-        )}
-        {geo.pos2 && (
-          <button
-            type="button"
-            className="map-btn"
-            onClick={() => mapRef.current?.flyTo(geo.pos2, 9, { duration: 0.7 })}
-          >
-            <Train size={14} /> Train 2
-          </button>
-        )}
-        <button
-          type="button"
-          className={`map-btn ${showRailOverlay ? "active" : ""}`}
-          onClick={() => setShowRailOverlay((v) => !v)}
-        >
-          <Layers size={14} /> Rail Lines {showRailOverlay ? "ON" : "OFF"}
-        </button>
-      </div>
-
-      {/* Floating Legend */}
-      <div className="map-legend">
+      <div className="map-footer-legend">
         <span><i className="lg-line blue" /> Train 1 ({trip?.leg1?.train})</span>
         <span><i className="lg-line orange" /> Train 2 ({trip?.leg2?.train})</span>
         <span><i className="lg-dot inter" /> Interchange ({geo.transfer})</span>
