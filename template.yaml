@@ -302,6 +302,9 @@ Resources:
         Weather:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: '/weather/{station}', Method: GET }
+        Hotels:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/hotels/{station}', Method: GET }
         RailRadarTrain:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: '/railradar/train/{number}', Method: GET }

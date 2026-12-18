@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from decimal import Decimal
 from math import isfinite
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
 from botocore.exceptions import ClientError
@@ -15,6 +16,7 @@ from botocore.exceptions import ClientError
 from common.fogmode_risk import (
     DataStatus,
     Report,
+    STALE_THRESHOLD_MIN,
     TrainStatus,
     Trip,
     _rep_tie_key,
@@ -23,6 +25,7 @@ from common.fogmode_risk import (
     cautious_eta_delay,
     is_leg2_short_terminated_disrupting,
     is_short_terminated_before_transfer,
+    normalize_platform,
     normalize_train_status,
     should_alert,
 )
@@ -279,6 +282,191 @@ def _round_opt(val: float | None, digits: int) -> float | None:
     return round(val, digits) if val is not None else None
 
 
+MAX_PLATFORM_CHANGE_HISTORY = 10
+PLATFORM_FLIP_COOLDOWN_MIN = 15.0
+MULTI_LEG_FETCH_DEADLINE_S = 10.0
+_OVERALL_STATE_RANK = {"SAFE": 0, "UNKNOWN": 1, "WATCH": 2, "AT_RISK": 3, "CRITICAL": 4, "DISRUPTED": 5}
+
+
+def _fetch_extra_reports_parallel(
+    prov: Any,
+    tasks: List[Tuple[str, str, str, str, str]],
+    now_min: float,
+    trip: Dict[str, Any],
+    deadline_s: float = MULTI_LEG_FETCH_DEADLINE_S,
+) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Fetch independent multi-leg reports in bounded parallel with an overall deadline.
+
+    `tasks` is a list of `(task_key, train_no, date_str, station, leg_role)`.
+    Individual failures or timeouts degrade gracefully to `None`.
+    """
+    if not tasks:
+        return {}
+    results: Dict[str, Optional[Dict[str, Any]]] = {tk[0]: None for tk in tasks}
+    deadline = time.monotonic() + max(0.5, float(deadline_s))
+
+    def _run_one(item: Tuple[str, str, str, str, str]) -> Tuple[str, Optional[Dict[str, Any]]]:
+        tk, tno, d_str, stn, role = item
+        try:
+            rep = prov.fetch(tno, d_str, stn, now_min, trip, leg=role)
+            return tk, rep if isinstance(rep, dict) else None
+        except Exception:
+            return tk, None
+
+    pool = ThreadPoolExecutor(max_workers=min(4, len(tasks)))
+    try:
+        future_map = {pool.submit(_run_one, item): item[0] for item in tasks}
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            for fut in as_completed(future_map, timeout=remaining):
+                tk = future_map[fut]
+                try:
+                    _, rep = fut.result(timeout=0)
+                    results[tk] = rep
+                except Exception:
+                    results[tk] = None
+                if time.monotonic() >= deadline:
+                    break
+        except TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return results
+
+
+def _transfer_summary_from_assessment(tr_meta: Dict[str, Any], a: Any) -> Dict[str, Any]:
+    s_range = (
+        [round(a.risk_score_range[0], 4), round(a.risk_score_range[1], 4)]
+        if a.risk_score_range is not None
+        else None
+    )
+    return {
+        **tr_meta,
+        "state": a.state,
+        "riskScore": _round_opt(a.risk_score, 4),
+        "riskScoreRange": s_range,
+        "uncertaintyLevel": a.uncertainty_level,
+        "confidence": a.confidence,
+        "shortfallMin": _round_opt(a.shortfall_min, 4),
+        "mu": round(a.leg1.mu, 1) if a.leg1.mu is not None else None,
+        "sigma": round(a.leg1.sigma, 1) if a.leg1.sigma is not None else None,
+        "muConn": _round_opt(a.leg2.mu, 1),
+        "sigmaConn": _round_opt(a.leg2.sigma, 1),
+        "disrupted": a.disrupted,
+        "disruptionReason": a.disruption_reason,
+        "leg1Status": a.leg1.operational_status,
+        "leg2Status": a.leg2.operational_status,
+        "leg1DataStatus": a.leg1.data_status,
+        "leg2DataStatus": a.leg2.data_status,
+        "staleMin": round(a.stale_min, 1) if a.stale_min is not None else None,
+        "isCalibratedProbability": a.is_calibrated_probability,
+    }
+
+
+R8_HORIZON_MIN = 240.0
+
+
+def _alert_why_priority(why: str) -> int:
+    """Return descending priority rank for selecting the headline alert across multi-leg transfers."""
+    if why.startswith("disrupted:"):
+        return 70
+    if why.startswith("escalated to "):
+        return 60
+    if why.startswith("disruption cleared"):
+        return 50
+    if why == "risk increased materially":
+        return 40
+    if why == "train operational status unknown - verify live":
+        return 30
+    if why == "feed silent - running blind":
+        return 20
+    if why.startswith("platform changed:"):
+        return 10
+    return 0
+
+
+def _detect_platform_changes(
+    readings: List[Tuple[str, str, str, Optional[Dict[str, Any]], int, str]],
+    prev_platforms: Dict[str, Any],
+    prev_alerted: Dict[str, Any],
+    now_min: float,
+    now_epoch: float,
+    eta_by_transfer: Optional[Dict[int, float]] = None,
+) -> Tuple[Dict[str, str], Dict[str, Any], List[Dict[str, Any]]]:
+    """Compare incoming live/simulated platform readings against prior known baseline.
+
+    - Baseline is established ONLY from a previous valid live/simulated reading (never
+      from a scheduled timetable platform).
+    - Missing values and formatting-only changes never trigger alerts.
+    - When a change is suppressed by flip-flop cooldown (`PLATFORM_FLIP_COOLDOWN_MIN`) or
+      deferred outside the `R8_HORIZON_MIN` window, `lastKnownPlatforms` is NOT advanced
+      so the suppressed change remains eligible for notification once allowed.
+    """
+    updated_platforms: Dict[str, str] = {}
+    for k, v in (prev_platforms or {}).items():
+        nv = normalize_platform(v)
+        if nv is not None:
+            updated_platforms[str(k)] = nv
+    updated_alerted: Dict[str, Any] = dict(prev_alerted or {})
+    changes: List[Dict[str, Any]] = []
+
+    for leg_key, train_no, station, rep, tr_idx, role in readings:
+        if not isinstance(rep, dict):
+            continue
+        new_pf = normalize_platform(rep.get("platform"))
+        if new_pf is None:
+            continue
+        prev_pf = updated_platforms.get(leg_key)
+        if prev_pf is None:
+            # First valid live/simulated reading establishes baseline only (no alert).
+            updated_platforms[leg_key] = new_pf
+            continue
+        if prev_pf == new_pf:
+            continue
+
+        # Check rapid flip-flop cooldown (A -> B -> A) and same-target dedup within cooldown.
+        last_al = updated_alerted.get(leg_key)
+        if isinstance(last_al, dict):
+            try:
+                at_min = float(last_al.get("atMin", -1e9))
+            except (TypeError, ValueError):
+                at_min = -1e9
+            since_al = now_min - at_min
+            if str(last_al.get("from") or "") == new_pf and str(last_al.get("to") or "") == prev_pf and since_al < PLATFORM_FLIP_COOLDOWN_MIN:
+                # Do NOT advance updated_platforms; if train stays on new_pf after cooldown, it will alert.
+                continue
+            if str(last_al.get("to") or "") == new_pf and since_al < PLATFORM_FLIP_COOLDOWN_MIN:
+                continue
+
+        # Check per-transfer R8 horizon; defer without advancing baseline if outside 4 h window.
+        if eta_by_transfer is not None and tr_idx in eta_by_transfer:
+            tr_eta = eta_by_transfer[tr_idx]
+            if tr_eta is not None and tr_eta > R8_HORIZON_MIN:
+                continue
+
+        raw_kind = str(rep.get("kind") or "estimated").lower()
+        kind = raw_kind if raw_kind in ("observed", "estimated", "simulated") else "estimated"
+        updated_platforms[leg_key] = new_pf
+        changes.append(
+            {
+                "leg": leg_key,
+                "train": str(train_no),
+                "station": str(station),
+                "transferIndex": int(tr_idx),
+                "role": role,
+                "from": prev_pf,
+                "to": new_pf,
+                "detectedAtMin": round(float(now_min), 1),
+                "detectedAtEpoch": int(now_epoch),
+                "kind": kind,
+                "source": str(rep.get("source") or "unknown"),
+            }
+        )
+        updated_alerted[leg_key] = {"from": prev_pf, "to": new_pf, "atMin": round(float(now_min), 2)}
+
+    return updated_platforms, updated_alerted, changes
+
+
 def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     trip_id = event["tripId"]
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
@@ -395,7 +583,11 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             raise
         return {"tripId": trip_id, "noData": True, "state": safe_state}
 
-    if not reports1 and not reports2:
+    legs_cfg = t.get("legs") if isinstance(t.get("legs"), list) else []
+    transfers_cfg = t.get("transfers") if isinstance(t.get("transfers"), list) else []
+    is_multi_leg = len(legs_cfg) >= 3 and len(transfers_cfg) >= len(legs_cfg) - 1
+
+    if not is_multi_leg and not reports1 and not reports2:
         return _persist_no_data()
 
     # Route-aware weather (optional live Open-Meteo, or manual/simulator preset).
@@ -495,11 +687,12 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         rho=rho_input,
     )
 
-    if not reports1 and not assessment.disrupted:
+    t0_no_data = not reports1 and not assessment.disrupted
+    if not is_multi_leg and t0_no_data:
         return _persist_no_data()
 
     p = assessment.risk_score
-    state = assessment.state
+    state = "UNKNOWN" if (t0_no_data and str(t.get("state", "UNKNOWN")) in ("SAFE", "UNKNOWN")) else assessment.state
     mu1, sd1 = assessment.leg1.mu, assessment.leg1.sigma
     mu2, sd2 = assessment.leg2.mu, assessment.leg2.sigma
     stale_combined = assessment.stale_min
@@ -509,26 +702,326 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         or assessment.leg2.data_status == DataStatus.UNKNOWN_STATUS.value
     )
 
-    alert, why = should_alert(
-        alerted_state=str(t.get("alertedState", "UNKNOWN")),
-        new_state=state,
-        p=p,
-        last_alert_p=_fl(t.get("lastAlertP")),
-        now_min=now_min,
-        last_alert_t=_fl(t.get("lastAlertMin")),
-        stale_min=stale_combined,
-        eta_left_min=eta_left,
-        fresh=assessment.fresh_for_recovery,
-        status_unknown=status_unknown,
-        disruption_reason=assessment.disruption_reason,
-        last_disruption_reason=t.get("lastAlertDisruptionReason"),
-        conditional_on_leg2_schedule=assessment.conditional_on_leg2_schedule,
+    # Multi-leg evaluation (only when trip has 3+ legs; 2-leg path stays untouched)
+    updated_transfers: Optional[List[Dict[str, Any]]] = None
+    extra_leg_reports_map: Dict[str, List[Dict[str, Any]]] = dict(t.get("legReports") or {}) if is_multi_leg else {}
+    extra_leg_live_meta: Dict[str, Dict[str, Any]] = dict(t.get("legLiveMeta") or {}) if is_multi_leg else {}
+    platform_readings: List[Tuple[str, str, str, Optional[Dict[str, Any]], int, str]] = [
+        ("leg1", str(t["leg1"]["train"]), transfer_stn_str, rep1, 0, "arrival"),
+        ("leg2", str(t["leg2"]["train"]), transfer_stn_str, rep2, 0, "departure"),
+    ]
+    overall_state = state
+    overall_risk_score = _round_opt(p, 4)
+    overall_risk_kind = "worst_transfer_heuristic"
+    eta_by_transfer: Dict[int, float] = {0: eta_left}
+    transfer_contexts: List[Dict[str, Any]] = []
+    any_extra_usable = False
+
+    if is_multi_leg:
+        # Fetch reports for extra transfers (index >= 1) in bounded parallel with overall deadline
+        fetch_tasks: List[Tuple[str, str, str, str, str]] = []
+        for idx in range(1, len(transfers_cfg)):
+            tr_m = transfers_cfg[idx]
+            tr_s = str(tr_m.get("station", "")).upper()
+            l_from = legs_cfg[idx]
+            l_to = legs_cfg[idx + 1]
+            # For RailRadar, "arrival"/"departure" selects delayArrival/delayDeparture;
+            # for SimulatorProvider, "leg{n}" selects "leg{n}Reports".
+            is_sim_prov = str(t.get("provider", "sim")) == "sim"
+            fetch_tasks.append((
+                f"t{idx}_from",
+                str(l_from["train"]),
+                str(l_from.get("date") or leg2_date),
+                tr_s,
+                f"leg{idx + 1}" if is_sim_prov else "arrival",
+            ))
+            fetch_tasks.append((
+                f"t{idx}_to",
+                str(l_to["train"]),
+                str(l_to.get("date") or leg2_date),
+                tr_s,
+                f"leg{idx + 2}" if is_sim_prov else "departure",
+            ))
+        fetched_extra = _fetch_extra_reports_parallel(prov, fetch_tasks, now_min, t)
+        t0_summary = _transfer_summary_from_assessment(dict(transfers_cfg[0]), assessment)
+        if t0_no_data:
+            t0_summary["state"] = state
+        updated_transfers = [t0_summary]
+        transfer_contexts.append(
+            {
+                "idx": 0,
+                "meta": dict(transfers_cfg[0]),
+                "assessment": assessment,
+                "state": state,
+                "p": p,
+                "stale": stale_combined,
+                "eta_left": eta_left,
+                "fresh": assessment.fresh_for_recovery,
+                "status_unknown": status_unknown,
+                "cond_leg2": assessment.conditional_on_leg2_schedule,
+                "disruption_reason": assessment.disruption_reason,
+                "weather": weather,
+                "weather_warning": None,
+                "weather_is_partial": False,
+                "from_leg": legs_cfg[0],
+                "to_leg": legs_cfg[1],
+                "station": transfer_stn_str,
+                "dest": dest_stn_str,
+                "has_data": not t0_no_data,
+            }
+        )
+        for idx in range(1, len(transfers_cfg)):
+            tr_m = dict(transfers_cfg[idx])
+            tr_s = str(tr_m.get("station", "")).upper()
+            tr_dest = str(tr_m.get("destStn") or "").upper() or None
+            l_from = legs_cfg[idx]
+            l_to = legs_cfg[idx + 1]
+            r_from = fetched_extra.get(f"t{idx}_from")
+            r_to = fetched_extra.get(f"t{idx}_to")
+            hist_from_key = f"leg{idx + 1}_arr_t{idx}"
+            hist_to_key = f"leg{idx + 2}_dep_t{idx}"
+            raw_f, ooo_f = _append_report(
+                extra_leg_reports_map.get(hist_from_key, []),
+                r_from,
+                leg="leg1",
+                transfer_stn=tr_s,
+                dest_stn=tr_dest,
+            )
+            raw_t, ooo_t = _append_report(
+                extra_leg_reports_map.get(hist_to_key, []),
+                r_to,
+                leg="leg2",
+                transfer_stn=tr_s,
+                dest_stn=tr_dest,
+            )
+            extra_leg_reports_map[hist_from_key] = raw_f
+            extra_leg_reports_map[hist_to_key] = raw_t
+            if isinstance(r_from, dict) and any(r_from.get(k) is not None for k in ("current_station", "platform", "train_name")):
+                extra_leg_live_meta[f"leg{idx + 1}"] = {
+                    k: r_from[k]
+                    for k in ("train_name", "platform", "current_station", "current_station_name", "current_lat", "current_lon", "speed_kmh", "last_updated_at")
+                    if r_from.get(k) is not None
+                }
+            if isinstance(r_to, dict) and any(r_to.get(k) is not None for k in ("current_station", "platform", "train_name")):
+                extra_leg_live_meta[f"leg{idx + 2}"] = {
+                    k: r_to[k]
+                    for k in ("train_name", "platform", "current_station", "current_station_name", "current_lat", "current_lon", "speed_kmh", "last_updated_at")
+                    if r_to.get(k) is not None
+                }
+            # Track BOTH arriving and departing platform changes with distinct keys per transfer
+            platform_readings.append((f"leg{idx + 1}_arr_t{idx}", str(l_from["train"]), tr_s, r_from, idx, "arrival"))
+            platform_readings.append((f"leg{idx + 2}", str(l_to["train"]), tr_s, r_to, idx, "departure"))
+            reps_f = _to_reports(raw_f)
+            reps_t = _to_reports(raw_t)
+            if not reps_f and not reps_t:
+                updated_transfers.append({
+                    **tr_m,
+                    "state": "UNKNOWN",
+                    "riskScore": None,
+                    "uncertaintyLevel": "INSUFFICIENT_DATA",
+                    "confidence": "UNAVAILABLE",
+                    "disrupted": False,
+                    "isCalibratedProbability": False,
+                })
+                transfer_contexts.append(
+                    {
+                        "idx": idx,
+                        "meta": tr_m,
+                        "assessment": None,
+                        "state": "UNKNOWN",
+                        "p": None,
+                        "stale": None,
+                        "eta_left": None,
+                        "fresh": False,
+                        "status_unknown": False,
+                        "cond_leg2": False,
+                        "disruption_reason": None,
+                        "weather": None,
+                        "weather_warning": None,
+                        "weather_is_partial": False,
+                        "from_leg": l_from,
+                        "to_leg": l_to,
+                        "station": tr_s,
+                        "dest": tr_dest,
+                        "has_data": False,
+                    }
+                )
+                continue
+            any_extra_usable = True
+            tr_model = Trip(
+                gap_min=float(tr_m.get("gapMin", 45)),
+                mct_min=float(tr_m.get("mctMin", 20)),
+                transfer_stn=tr_s,
+                dest_stn=tr_dest,
+            )
+            tr_weather = get_corridor_fog(tr_s, fallback_fog=fallback_fog, enable_live=use_live_weather, **extra_weather_kw)
+            tr_fog = str(tr_weather.get("fogCategory", fallback_fog))
+            tr_a = assess_connection(
+                trip=tr_model,
+                now_min=now_min,
+                leg1_reports=reps_f,
+                leg2_reports=reps_t,
+                fog=tr_fog,
+                prev_state=str(tr_m.get("state", "UNKNOWN")),
+                transfer_stn=tr_s,
+                dest_stn=tr_dest,
+                leg1_out_of_order=ooo_f,
+                leg2_out_of_order=ooo_t,
+                fog_leg2=tr_fog,
+                visibility_m=tr_weather.get("minVisibilityM"),
+                visibility_m_leg2=tr_weather.get("minVisibilityM"),
+                rho=rho_input,
+            )
+            tr_eta = tr_a.eta_left_min
+            eta_by_transfer[idx] = tr_eta
+            updated_transfers.append(_transfer_summary_from_assessment(tr_m, tr_a))
+            transfer_contexts.append(
+                {
+                    "idx": idx,
+                    "meta": tr_m,
+                    "assessment": tr_a,
+                    "state": tr_a.state,
+                    "p": tr_a.risk_score,
+                    "stale": tr_a.stale_min,
+                    "eta_left": tr_eta,
+                    "fresh": tr_a.fresh_for_recovery,
+                    "status_unknown": (
+                        tr_a.leg1.data_status == DataStatus.UNKNOWN_STATUS.value
+                        or tr_a.leg2.data_status == DataStatus.UNKNOWN_STATUS.value
+                    ),
+                    "cond_leg2": tr_a.conditional_on_leg2_schedule,
+                    "disruption_reason": tr_a.disruption_reason,
+                    "weather": tr_weather,
+                    "weather_warning": tr_weather.get("coverageWarning") if (use_live_weather and tr_weather.get("isPartial")) else None,
+                    "weather_is_partial": bool(use_live_weather and tr_weather.get("isPartial")),
+                    "from_leg": l_from,
+                    "to_leg": l_to,
+                    "station": tr_s,
+                    "dest": tr_dest,
+                    "has_data": True,
+                }
+            )
+
+        if t0_no_data and not any_extra_usable:
+            return _persist_no_data()
+
+        overall_state = max(
+            (str(tr.get("state", "UNKNOWN")) for tr in updated_transfers),
+            key=lambda s: _OVERALL_STATE_RANK.get(s, 0),
+        )
+        scores = [float(tr["riskScore"]) for tr in updated_transfers if tr.get("riskScore") is not None]
+        overall_risk_score = round(max(scores), 4) if scores else None
+    elif len(transfers_cfg) == 1:
+        updated_transfers = [_transfer_summary_from_assessment(dict(transfers_cfg[0]), assessment)]
+
+    # Platform-change detection (baseline strictly from prior live reading, never scheduled platform)
+    seed_platforms: Dict[str, Any] = dict(t.get("lastKnownPlatforms") or {})
+    if "leg1" not in seed_platforms and isinstance(t.get("leg1LiveMeta"), dict):
+        seed_platforms["leg1"] = t["leg1LiveMeta"].get("platform")
+    if "leg2" not in seed_platforms and isinstance(t.get("leg2LiveMeta"), dict):
+        seed_platforms["leg2"] = t["leg2LiveMeta"].get("platform")
+    updated_platforms, updated_alerted_platforms, new_platform_changes = _detect_platform_changes(
+        platform_readings,
+        seed_platforms,
+        t.get("lastAlertedPlatforms") or {},
+        now_min,
+        now_epoch,
+        eta_by_transfer=eta_by_transfer,
     )
+    platform_history = (list(t.get("platformChanges") or []) + new_platform_changes)[-MAX_PLATFORM_CHANGE_HISTORY:]
+
+    alert_eval_state = overall_state if is_multi_leg else state
+    alert_eval_p = overall_risk_score if (is_multi_leg and overall_risk_score is not None) else p
+    alert_disruption = assessment.disruption_reason
+    alert_primary_ctx: Optional[Dict[str, Any]] = None
+    firing_transfer_results: Dict[int, Tuple[str, Dict[str, Any]]] = {}
+
+    if not is_multi_leg:
+        alert, why = should_alert(
+            alerted_state=str(t.get("alertedState", "UNKNOWN")),
+            new_state=state,
+            p=p,
+            last_alert_p=_fl(t.get("lastAlertP")),
+            now_min=now_min,
+            last_alert_t=_fl(t.get("lastAlertMin")),
+            stale_min=stale_combined,
+            eta_left_min=eta_left,
+            fresh=assessment.fresh_for_recovery,
+            status_unknown=status_unknown,
+            disruption_reason=assessment.disruption_reason,
+            last_disruption_reason=t.get("lastAlertDisruptionReason"),
+            conditional_on_leg2_schedule=assessment.conditional_on_leg2_schedule,
+            platform_changes=new_platform_changes,
+        )
+    else:
+        # Evaluate R0-R5, R7, R8 independently per transfer using each transfer's own metrics.
+        for ctx in transfer_contexts:
+            idx = ctx["idx"]
+            tr_m = ctx["meta"]
+            tr_pcs = [pc for pc in new_platform_changes if pc.get("transferIndex") == idx]
+            if not ctx["has_data"] and not tr_pcs:
+                continue
+            tr_prev_alerted = str(tr_m.get("alertedState", "UNKNOWN"))
+            tr_alert, tr_why = should_alert(
+                alerted_state=tr_prev_alerted,
+                new_state=ctx["state"],
+                p=ctx["p"],
+                last_alert_p=_fl(tr_m.get("lastAlertP")),
+                now_min=now_min,
+                last_alert_t=_fl(tr_m.get("lastAlertMin")),
+                stale_min=ctx["stale"],
+                eta_left_min=ctx["eta_left"] if ctx["eta_left"] is not None else 0.0,
+                fresh=ctx["fresh"],
+                status_unknown=ctx["status_unknown"],
+                disruption_reason=ctx["disruption_reason"],
+                last_disruption_reason=tr_m.get("lastAlertDisruptionReason"),
+                conditional_on_leg2_schedule=ctx["cond_leg2"],
+                platform_changes=tr_pcs,
+            )
+            # Suppress individual-transfer R6 all-clear; R6 is evaluated across ALL transfers below.
+            if tr_alert and tr_why not in ("all clear", "status verified - all clear"):
+                firing_transfer_results[idx] = (tr_why, ctx)
+
+        if firing_transfer_results:
+            alert = True
+            best_idx = max(
+                firing_transfer_results.keys(),
+                key=lambda i: (
+                    _alert_why_priority(firing_transfer_results[i][0]),
+                    _OVERALL_STATE_RANK.get(firing_transfer_results[i][1]["state"], 0),
+                    float(firing_transfer_results[i][1]["p"]) if firing_transfer_results[i][1]["p"] is not None else -1.0,
+                ),
+            )
+            why, alert_primary_ctx = firing_transfer_results[best_idx]
+            alert_disruption = alert_primary_ctx["disruption_reason"]
+            if overall_state == "DISRUPTED" and not alert_disruption and updated_transfers:
+                alert_disruption = next((tr.get("disruptionReason") for tr in updated_transfers if tr.get("disrupted")), None)
+        else:
+            # Journey-level R6 all-clear: requires ALL transfers to be SAFE, fresh, and verified.
+            all_safe_verified = bool(transfer_contexts) and all(
+                ctx["state"] == "SAFE"
+                and ctx["fresh"]
+                and not ctx["status_unknown"]
+                and not ctx["cond_leg2"]
+                and ctx["p"] is not None
+                and ctx["stale"] is not None
+                and ctx["stale"] < STALE_THRESHOLD_MIN
+                for ctx in transfer_contexts
+            )
+            prev_trip_alerted = str(t.get("alertedState", "UNKNOWN"))
+            if all_safe_verified and prev_trip_alerted in ("WATCH", "AT_RISK", "CRITICAL", "DISRUPTED"):
+                alert, why = True, "all clear"
+                alert_primary_ctx = transfer_contexts[0]
+            elif all_safe_verified and prev_trip_alerted == "UNKNOWN" and _fl(t.get("lastAlertMin")) is not None:
+                alert, why = True, "status verified - all clear"
+                alert_primary_ctx = transfer_contexts[0]
+            else:
+                alert, why = False, ""
 
     primary_est = assessment.leg1 if assessment.leg1.source is not None else assessment.leg2
-    fallback_rep = reports1[-1] if reports1 else reports2[-1]
-    data_source = primary_est.source or fallback_rep.source
-    data_kind = primary_est.kind or fallback_rep.kind
+    fallback_rep = reports1[-1] if reports1 else (reports2[-1] if reports2 else None)
+    data_source = primary_est.source or (fallback_rep.source if fallback_rep is not None else "none")
+    data_kind = primary_est.kind or (fallback_rep.kind if fallback_rep is not None else "unavailable")
     score_rounded = _round_opt(p, 4)
     score_range = (
         [round(assessment.risk_score_range[0], 4), round(assessment.risk_score_range[1], 4)]
@@ -582,6 +1075,19 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         if not assessment.disrupted and uncertainty_level == "LOW":
             uncertainty_level = "MODERATE"
             confidence = "MEDIUM"
+
+    # Never advance lastKnownPlatforms for a change if alert was not actually emitted on this tick
+    persisted_platforms = updated_platforms
+    if new_platform_changes and not alert:
+        persisted_platforms = {}
+        for k, v in (seed_platforms or {}).items():
+            nv = normalize_platform(v)
+            if nv is not None:
+                persisted_platforms[k] = nv
+        changed_legs = {pc["leg"] for pc in new_platform_changes}
+        for k, v in updated_platforms.items():
+            if k not in changed_legs:
+                persisted_platforms[k] = v
 
     new_ver = int(t.get("version", 0)) + 1
     finished_sim = t.get("provider", "sim") == "sim" and now_min >= 340.0
@@ -655,6 +1161,15 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             if isinstance(rep2, dict) and any(rep2.get(k) is not None for k in ("current_station", "platform", "train_name"))
             else {}
         ),
+        "lastKnownPlatforms": persisted_platforms,
+        "lastAlertedPlatforms": updated_alerted_platforms if (alert or not new_platform_changes) else dict(t.get("lastAlertedPlatforms") or {}),
+        "platformChanges": platform_history,
+        "overallState": overall_state,
+        "overallRiskScore": overall_risk_score,
+        "overallRiskKind": overall_risk_kind,
+        **({"transfers": updated_transfers} if updated_transfers is not None else {}),
+        **({"legReports": extra_leg_reports_map} if is_multi_leg else {}),
+        **({"legLiveMeta": extra_leg_live_meta} if is_multi_leg and extra_leg_live_meta else {}),
         "dataSource": data_source,
         "dataKind": data_kind,
         "updatedAt": int(now_epoch),
@@ -663,26 +1178,53 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         **extra,
     }
 
-    alert_event_id = f"{trip_id}#{state}#{new_ver}"
-    alert_render_state = state
+    effective_state = alert_eval_state if is_multi_leg else state
+    effective_p_rounded = _round_opt(alert_eval_p, 4) if is_multi_leg else score_rounded
+    effective_disruption = alert_disruption if is_multi_leg else assessment.disruption_reason
+    alert_event_id = f"{trip_id}#{effective_state}#{new_ver}"
+    alert_render_state = effective_state
     if alert:
         prev_alerted = str(t.get("alertedState", "UNKNOWN"))
         # If R7 fired an UNKNOWN advisory while state is WATCH/AT_RISK outside the horizon,
         # record alertedState as UNKNOWN (not WATCH/AT_RISK) so a later escalation inside the
         # horizon still triggers R1, while repeated UNKNOWN advisories remain throttled.
-        if (
+        if why.startswith("platform changed:"):
+            # R8 platform-change alert must NEVER overwrite alertedState so subsequent
+            # R1 escalations or R6 all-clears behave identically.
+            alert_render_state = prev_alerted
+        elif (
             why == "train operational status unknown - verify live"
-            and state in ("WATCH", "AT_RISK")
+            and effective_state in ("WATCH", "AT_RISK")
             and prev_alerted in ("SAFE", "UNKNOWN")
         ):
             alert_render_state = "UNKNOWN"
+        if is_multi_leg and updated_transfers is not None:
+            if why in ("all clear", "status verified - all clear"):
+                for tr_obj in updated_transfers:
+                    tr_obj["alertedState"] = "SAFE"
+                    tr_obj["lastAlertMin"] = now_min
+                    tr_obj["lastAlertP"] = tr_obj.get("riskScore")
+                    tr_obj["lastAlertDisruptionReason"] = None
+            else:
+                for f_idx, (f_why, f_ctx) in firing_transfer_results.items():
+                    tr_obj = updated_transfers[f_idx]
+                    if not f_why.startswith("platform changed:"):
+                        f_prev = str(tr_obj.get("alertedState", "UNKNOWN"))
+                        if f_why == "train operational status unknown - verify live" and f_ctx["state"] in ("WATCH", "AT_RISK") and f_prev in ("SAFE", "UNKNOWN"):
+                            tr_obj["alertedState"] = "UNKNOWN"
+                        else:
+                            tr_obj["alertedState"] = f_ctx["state"]
+                    tr_obj["lastAlertMin"] = now_min
+                    tr_obj["lastAlertP"] = _round_opt(f_ctx["p"], 4)
+                    tr_obj["lastAlertDisruptionReason"] = f_ctx["disruption_reason"] if f_ctx["state"] == "DISRUPTED" else None
+            upd["transfers"] = updated_transfers
         upd.update(
             {
                 "alertedState": alert_render_state,
-                "lastAlertP": score_rounded,
+                "lastAlertP": effective_p_rounded,
                 "lastAlertMin": now_min,
                 "lastAlertWhy": why,
-                "lastAlertDisruptionReason": assessment.disruption_reason if state == "DISRUPTED" else None,
+                "lastAlertDisruptionReason": effective_disruption if effective_state == "DISRUPTED" else None,
                 "lastAlertEventId": alert_event_id,
             }
         )
@@ -729,13 +1271,14 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 "leg2Status": assessment.leg2.operational_status,
                 "leg1DataStatus": assessment.leg1.data_status,
                 "leg2DataStatus": assessment.leg2.data_status,
-                "disruptionReason": assessment.disruption_reason,
-                "state": state,
+                "disruptionReason": effective_disruption if (is_multi_leg and alert) else assessment.disruption_reason,
+                "state": effective_state if (is_multi_leg and alert) else state,
                 "staleMin": round(stale_combined, 1) if stale_combined is not None else None,
                 "staleMinLeg1": round(assessment.stale_min_leg1, 1) if assessment.stale_min_leg1 is not None else None,
                 "staleMinLeg2": round(assessment.stale_min_leg2, 1) if assessment.stale_min_leg2 is not None else None,
                 "alert": alert,
                 "why": why,
+                **({"platformChanges": new_platform_changes} if new_platform_changes else {}),
                 "source": data_source,
                 "kind": data_kind,
                 "ttl": int(now_epoch) + 3 * 86400,
@@ -745,49 +1288,97 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     alert_delivered = False
     if alert:
-        leg1_reaches_transfer = assessment.leg1.operational_status not in (
-            TrainStatus.CANCELLED.value,
-            TrainStatus.SHORT_TERMINATED.value,
-        ) or assessment.leg1.data_status != DataStatus.DISRUPTED.value
+        if is_multi_leg and alert_primary_ctx is not None:
+            p_ctx = alert_primary_ctx
+            p_a = p_ctx["assessment"]
+            r_trip = {
+                **t,
+                "leg1": p_ctx["from_leg"],
+                "leg2": p_ctx["to_leg"],
+                "transferStn": p_ctx["station"],
+                "destStn": p_ctx["dest"],
+                "gapMin": p_ctx["meta"].get("gapMin", t["gapMin"]),
+                "mctMin": p_ctx["meta"].get("mctMin", t["mctMin"]),
+                "arrMinOfDay": p_ctx["meta"].get("arrMinOfDay", t["arrMinOfDay"]),
+            }
+            r_state = alert_render_state if not why.startswith("platform changed:") else p_ctx["state"]
+            r_p = p_ctx["p"]
+            r_mu1 = p_a.leg1.mu if p_a is not None else None
+            r_sd1 = p_a.leg1.sigma if p_a is not None else None
+            r_mu2 = p_a.leg2.mu if p_a is not None else None
+            r_stale = p_ctx["stale"]
+            r_vis = (p_ctx["weather"] or {}).get("minVisibilityM")
+            r_disruption = p_ctx["disruption_reason"] or effective_disruption
+            r_cond = p_ctx["cond_leg2"]
+            r_unc = p_a.uncertainty_level if p_a is not None else "INSUFFICIENT_DATA"
+            r_unk = p_ctx["status_unknown"]
+            r_wwarn = p_ctx["weather_warning"]
+            r_wpart = p_ctx["weather_is_partial"]
+            r_l1_reaches = (
+                p_a is None
+                or p_a.leg1.operational_status not in (TrainStatus.CANCELLED.value, TrainStatus.SHORT_TERMINATED.value)
+                or p_a.leg1.data_status != DataStatus.DISRUPTED.value
+            )
+            r_date = str(p_ctx["from_leg"].get("date") or leg1_date)
+        else:
+            r_trip = t
+            r_state = alert_render_state
+            r_p = p
+            r_mu1, r_sd1, r_mu2 = mu1, sd1, mu2
+            r_stale = stale_combined
+            r_vis = weather.get("minVisibilityM")
+            r_disruption = assessment.disruption_reason
+            r_cond = assessment.conditional_on_leg2_schedule
+            r_unc = uncertainty_level
+            r_unk = status_unknown
+            r_wwarn = weather_warning
+            r_wpart = weather_is_partial
+            r_l1_reaches = assessment.leg1.operational_status not in (
+                TrainStatus.CANCELLED.value,
+                TrainStatus.SHORT_TERMINATED.value,
+            ) or assessment.leg1.data_status != DataStatus.DISRUPTED.value
+            r_date = leg1_date
+
         recommendation_note = None
-        if leg1_reaches_transfer and mu1 is not None and sd1 is not None:
-            cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(mu1, sd1)
+        if r_l1_reaches and r_mu1 is not None and r_sd1 is not None:
+            cautious_arr = float(r_trip["arrMinOfDay"]) + cautious_eta_delay(r_mu1, r_sd1)
             rec = recommend_services(
                 TIMETABLE,
-                t["transferStn"],
+                r_trip["transferStn"],
                 cautious_arr,
-                float(t["mctMin"]),
-                destination=str(t["destStn"]) if t.get("destStn") else None,
-                exclude_train=t["leg2"]["train"],
-                base_date=leg1_date,
-                feeder_eta_uncertain=assessment.uncertainty_level in ("HIGH", "INSUFFICIENT_DATA"),
+                float(r_trip["mctMin"]),
+                destination=str(r_trip["destStn"]) if r_trip.get("destStn") else None,
+                exclude_train=r_trip["leg2"]["train"],
+                base_date=r_date,
+                feeder_eta_uncertain=r_unc in ("HIGH", "INSUFFICIENT_DATA"),
             )
             opts = rec.options
             recommendation_note = rec.explanation
         else:
             opts = []
-            if not leg1_reaches_transfer:
+            if not r_l1_reaches:
                 recommendation_note = (
-                    f"Feeder train {t['leg1']['train']} is disrupted and may not reach {t['transferStn']}; "
+                    f"Feeder train {r_trip['leg1']['train']} is disrupted and may not reach {r_trip['transferStn']}; "
                     "onward backup options are withheld."
                 )
         subject, body = render_alert(
-            t,
-            alert_render_state,
-            p,
+            r_trip,
+            r_state,
+            r_p,
             why,
-            mu1,
-            stale_combined,
+            r_mu1,
+            r_stale,
             opts,
-            mu_conn=mu2,
-            visibility_m=weather.get("minVisibilityM"),
-            disruption_reason=assessment.disruption_reason,
-            conditional_on_leg2_schedule=assessment.conditional_on_leg2_schedule,
-            uncertainty_level=uncertainty_level,
-            status_unknown=status_unknown,
+            mu_conn=r_mu2,
+            visibility_m=r_vis,
+            disruption_reason=r_disruption,
+            conditional_on_leg2_schedule=r_cond,
+            uncertainty_level=r_unc,
+            status_unknown=r_unk,
             recommendation_note=recommendation_note,
-            weather_warning=weather_warning,
-            weather_is_partial=weather_is_partial,
+            weather_warning=r_wwarn,
+            weather_is_partial=r_wpart,
+            platform_changes=new_platform_changes if new_platform_changes else None,
         )
         try:
             sns.publish(
@@ -842,4 +1433,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "alert": alert,
         "alertDelivered": alert_delivered,
         "why": why,
+        "overallState": overall_state,
+        "overallRiskScore": overall_risk_score,
+        "overallRiskKind": overall_risk_kind,
+        **({"platformChanges": new_platform_changes} if new_platform_changes else {}),
     }

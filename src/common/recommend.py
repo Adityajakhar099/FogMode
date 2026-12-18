@@ -713,6 +713,99 @@ def _evaluate_candidates(
     )
 
 
+def normalize_and_recommend_rows(
+    raw_rows: Sequence[Any],
+    station: str,
+    eta_min_of_day: float,
+    mct_min: float,
+    destination: Optional[str] = None,
+    exclude_train: Optional[str] = None,
+    k: int = 3,
+    safety_margin_min: float = DEFAULT_SAFETY_MARGIN_MIN,
+    status_lookup: Optional[StatusLookup] = None,
+    now_min: Optional[float] = None,
+    base_date: Optional[str] = None,
+    source: str = "external-timetable",
+    is_demo_timetable: bool = False,
+    timetable_stale: bool = False,
+    feeder_eta_uncertain: bool = False,
+    pre_malformed_count: int = 0,
+    rank_weights: Optional[Dict[str, float]] = None,
+    coverage_status_override: Optional[str] = None,
+    kind_override: Optional[str] = None,
+    include_legacy_flags: bool = False,
+    extra_warnings: Optional[Sequence[str]] = None,
+) -> RecommendationResult:
+    """Validate, normalize, deduplicate, and rank arbitrary schedule rows through `_evaluate_candidates`.
+
+    Preserves optional display metadata (`arrLabel`, `durationMin`) keyed by `(train, depMin)`
+    and attaches legacy `isDemo`/`verified` booleans only when `include_legacy_flags=True`.
+    """
+    _validate_rank_weights(rank_weights)
+    stn = _norm_stn(station) or ""
+    rows: List[Dict[str, Any]] = []
+    malformed = max(0, int(pre_malformed_count))
+    extras_by_key: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    for raw in raw_rows or ():
+        norm = _normalize_timetable_row(raw, stn)
+        if norm is None:
+            malformed += 1
+            continue
+        rows.append(norm)
+        key = (norm["train"], norm["depMin"])
+        if key not in extras_by_key and isinstance(raw, dict):
+            extra: Dict[str, Any] = {}
+            if raw.get("arrLabel") is not None:
+                extra["arrLabel"] = str(raw["arrLabel"])
+            if raw.get("durationMin") is not None and not isinstance(raw.get("durationMin"), bool):
+                try:
+                    dur = float(raw["durationMin"])
+                    if isfinite(dur) and dur >= 0:
+                        extra["durationMin"] = int(dur) if dur == int(dur) else round(dur, 1)
+                except (TypeError, ValueError):
+                    pass
+            if extra:
+                extras_by_key[key] = extra
+
+    res = _evaluate_candidates(
+        rows=rows,
+        station=stn,
+        eta_min_of_day=eta_min_of_day,
+        mct_min=mct_min,
+        destination=destination,
+        exclude_train=exclude_train,
+        k=k,
+        safety_margin_min=safety_margin_min,
+        status_lookup=status_lookup,
+        now_min=now_min,
+        base_date=base_date,
+        source=source,
+        is_demo_timetable=is_demo_timetable,
+        timetable_stale=timetable_stale,
+        feeder_eta_uncertain=feeder_eta_uncertain,
+        pre_malformed_count=malformed,
+        rank_weights=rank_weights,
+    )
+
+    for opt in res.options:
+        key = (str(opt.get("train", "")), int(opt.get("depMin", -1)))
+        if key in extras_by_key:
+            opt.update(extras_by_key[key])
+        if kind_override:
+            opt["kind"] = kind_override
+        if include_legacy_flags:
+            opt["isDemo"] = bool(opt.get("isDemoData", False))
+            opt["verified"] = bool(opt.get("statusVerified", False))
+
+    if coverage_status_override and res.options:
+        res.coverageStatus = coverage_status_override
+    if extra_warnings:
+        for w in extra_warnings:
+            if w and w not in res.warnings:
+                res.warnings.append(w)
+    return res
+
+
 def recommend_services_from_csv(
     station: str,
     eta_min_of_day: float,

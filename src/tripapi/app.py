@@ -50,6 +50,9 @@ USER_ID_INDEX = "UserIdIndex"
 RATE_LIMIT_PREFIX = "RATELIMIT#"
 MAX_USER_TRIP_PAGES = 10
 MAX_RAILRADAR_REQ_PER_MIN = 20
+MAX_OVERPASS_REQ_PER_MIN = 10
+MAX_LEGS = 4
+_OVERALL_STATE_RANK = {"SAFE": 0, "UNKNOWN": 1, "WATCH": 2, "AT_RISK": 3, "CRITICAL": 4, "DISRUPTED": 5}
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _SCENARIO_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _TRAIN_NO_RE = re.compile(r"^[A-Za-z0-9]{3,10}$")
@@ -155,22 +158,28 @@ def _is_owner(trip_item: Dict[str, Any], user_id: Optional[str]) -> bool:
     return bool(user_id and owner and owner == user_id)
 
 
-def _rate_limit_key(user_id: Optional[str], epoch_min: int) -> str:
+def _rate_limit_key(user_id: Optional[str], epoch_min: int, namespace: str = "railradar") -> str:
     raw = str(user_id or "anonymous").strip() or "anonymous"
     safe_user = re.sub(r"[^A-Za-z0-9._-]", "_", raw)
-    return f"{RATE_LIMIT_PREFIX}railradar#{safe_user}#{epoch_min}"
+    safe_ns = re.sub(r"[^A-Za-z0-9_-]", "_", namespace) or "default"
+    return f"{RATE_LIMIT_PREFIX}{safe_ns}#{safe_user}#{epoch_min}"
 
 
-def _check_railradar_rate_limit(user_id: Optional[str], now_s: Optional[float] = None) -> bool:
-    """Atomic DynamoDB-backed per-user, per-minute rate limit for RailRadar lookups.
+def _check_rate_limit(
+    namespace: str,
+    user_id: Optional[str],
+    limit: int,
+    now_s: Optional[float] = None,
+) -> bool:
+    """Atomic DynamoDB-backed per-user, per-minute rate limit shared across Lambda instances.
 
-    Stores counter rows under `tripId = "RATELIMIT#railradar#{user}#{epochMin}"` without
+    Stores counter rows under `tripId = "RATELIMIT#{namespace}#{user}#{epochMin}"` without
     a `userId` attribute so they are excluded from the sparse `UserIdIndex` GSI and
     expire automatically via `TripsTable` TTL (`expiresAt`). Fails closed on DynamoDB errors.
     """
     now = time.time() if now_s is None else float(now_s)
     epoch_min = int(now // 60)
-    pk = _rate_limit_key(user_id, epoch_min)
+    pk = _rate_limit_key(user_id, epoch_min, namespace=namespace)
     ttl_epoch = (epoch_min + 2) * 60
     try:
         TRIPS.update_item(
@@ -180,7 +189,7 @@ def _check_railradar_rate_limit(user_id: Optional[str], now_s: Optional[float] =
             ExpressionAttributeNames={"#c": "count", "#ttl": "expiresAt", "#rk": "recordKind"},
             ExpressionAttributeValues={
                 ":one": 1,
-                ":limit": MAX_RAILRADAR_REQ_PER_MIN,
+                ":limit": max(1, int(limit)),
                 ":ttl": ttl_epoch,
                 ":rk": "rate_limit",
             },
@@ -190,8 +199,16 @@ def _check_railradar_rate_limit(user_id: Optional[str], now_s: Optional[float] =
         code = exc.response.get("Error", {}).get("Code", "")
         if code == "ConditionalCheckFailedException":
             return False
-        print(json.dumps({"level": "WARN", "msg": "railradar_rate_limit_ddb_error", "errCode": code}))
+        print(json.dumps({"level": "WARN", "msg": f"{namespace}_rate_limit_ddb_error", "errCode": code}))
         return False
+
+
+def _check_railradar_rate_limit(user_id: Optional[str], now_s: Optional[float] = None) -> bool:
+    return _check_rate_limit("railradar", user_id, MAX_RAILRADAR_REQ_PER_MIN, now_s=now_s)
+
+
+def _check_overpass_rate_limit(user_id: Optional[str], now_s: Optional[float] = None) -> bool:
+    return _check_rate_limit("overpass", user_id, MAX_OVERPASS_REQ_PER_MIN, now_s=now_s)
 
 
 def _dec(obj: Any) -> Any:
@@ -267,6 +284,105 @@ def _compute_schedule_end_utc(now_utc: datetime, provider: str, leg2_date_str: s
         return min_end
 
 
+def _prevalidate_extra_legs(
+    extra_legs_spec: List[Dict[str, Any]],
+    extra_transfers_spec: List[Dict[str, Any]],
+    first_transfer_stn: str,
+    first_dest_stn: str,
+    provider: str,
+    prev_leg_sched_arr: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Validate all extra legs (index >= 2) and transfers before making any RailRadar calls."""
+    prev_board = first_transfer_stn
+    prev_arr_fallback = prev_leg_sched_arr
+    for idx, (ex_leg, ex_tr) in enumerate(zip(extra_legs_spec, extra_transfers_spec), start=2):
+        ex_train = str(ex_leg.get("train") or "").strip()
+        if not ex_train:
+            return _resp(400, {"error": f"legs[{idx}].train must be a non-empty train identifier."})
+        if provider == "railradar" and not _TRAIN_NO_RE.fullmatch(ex_train):
+            return _resp(400, {"error": f"legs[{idx}].train must be 3-10 alphanumeric characters for live tracking."})
+        tr_stn = str(ex_tr.get("station") or "").strip().upper()
+        if not tr_stn or not _STATION_RE.fullmatch(tr_stn):
+            return _resp(400, {"error": f"transfers[{idx - 1}].station must be a valid station code."})
+        if tr_stn == prev_board:
+            return _resp(400, {"error": f"transfers[{idx - 1}].station must differ from the preceding transfer station."})
+        next_dest = str(
+            ex_tr.get("destStn")
+            or (extra_transfers_spec[idx - 1]["station"] if (idx - 1) < len(extra_transfers_spec) else None)
+            or ex_leg.get("destStn")
+            or first_dest_stn
+        ).strip().upper()
+        if not next_dest or not _STATION_RE.fullmatch(next_dest) or next_dest == tr_stn:
+            return _resp(400, {"error": f"legs[{idx}] must have a valid destination differing from {tr_stn}."})
+        raw_arr = ex_tr.get("schedArr") or prev_arr_fallback
+        raw_dep = ex_tr.get("schedDep") or ex_leg.get("schedDep")
+        if raw_arr and raw_dep:
+            try:
+                a_min = _parse_hhmm(str(raw_arr).strip())
+                d_min = _parse_hhmm(str(raw_dep).strip())
+            except ValueError as exc:
+                return _resp(400, {"error": f"Invalid time on transfer {idx - 1}: {exc}"})
+            gap = (d_min + 1440 - a_min) if d_min < a_min else (d_min - a_min)
+            if gap <= 0 or gap > 720:
+                return _resp(400, {"error": f"Transfer {idx - 1} gap at {tr_stn} must be between 1 and 720 minutes."})
+        if ex_leg.get("date"):
+            try:
+                date.fromisoformat(str(ex_leg["date"]).strip())
+            except ValueError:
+                return _resp(400, {"error": f"legs[{idx}].date must be YYYY-MM-DD."})
+        prev_board = tr_stn
+        prev_arr_fallback = ex_leg.get("schedArr")
+    return None
+
+
+def _enrich_extra_leg_railradar(train_no: str, board_stn: str, end_stn: str, user_id: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Fetch RailRadar schedule for an extra leg (index >= 2) if within rate limit."""
+    if not _check_railradar_rate_limit(user_id):
+        return None, _resp(429, {"error": "Too many live train requests. Please wait a minute."})
+    from common.railradar import fetch_train_schedule
+
+    sched = fetch_train_schedule(train_no)
+    if not sched or not sched.get("halts"):
+        return {}, None
+    halts = sched["halts"]
+    out: Dict[str, Any] = {
+        "trainName": sched.get("name", ""),
+        "origin": str(sched.get("source") or "").strip().upper(),
+    }
+    h_board = next((h for h in halts if str(h.get("code", "")).upper() == board_stn), None)
+    h_end = next((h for h in halts if str(h.get("code", "")).upper() == end_stn), None)
+    if h_board:
+        if h_board.get("departure") or h_board.get("arrival"):
+            out["schedDep"] = str(h_board.get("departure") or h_board.get("arrival"))[:5]
+        if h_board.get("platform"):
+            out["platform"] = str(h_board["platform"])
+    if h_end and (h_end.get("arrival") or h_end.get("departure")):
+        out["schedArr"] = str(h_end.get("arrival") or h_end.get("departure"))[:5]
+    if h_board and h_end:
+        ib, ie = halts.index(h_board), halts.index(h_end)
+        if ib < ie:
+            seg = halts[ib : ie + 1]
+            out["routeCoords"] = {
+                str(h["code"]).upper(): {"name": h.get("name", h["code"]), "lat": h["lat"], "lon": h["lon"]}
+                for h in seg
+                if h.get("code") and h.get("lat") is not None and h.get("lon") is not None
+            }
+            out["mapStops"] = [
+                {
+                    "code": str(h["code"]).upper(),
+                    "name": h.get("name", h["code"]),
+                    "lat": h["lat"],
+                    "lon": h["lon"],
+                    "arrival": str(h.get("arrival") or "")[:5],
+                    "departure": str(h.get("departure") or "")[:5],
+                    "platform": str(h.get("platform") or ""),
+                }
+                for h in seg
+                if h.get("code") and h.get("lat") is not None and h.get("lon") is not None
+            ]
+    return out, None
+
+
 def _create_trip(
     body: Dict[str, Any],
     user_id: Optional[str] = None,
@@ -275,6 +391,57 @@ def _create_trip(
 ) -> Dict[str, Any]:
     stations = load_stations()
     trip_id = uuid.uuid4().hex
+
+    # Normalize optional multi-leg `legs[]` / `transfers[]` payload (2..MAX_LEGS legs)
+    raw_legs_in = body.get("legs")
+    raw_transfers_in = body.get("transfers")
+    extra_legs_spec: List[Dict[str, Any]] = []
+    extra_transfers_spec: List[Dict[str, Any]] = []
+    if raw_legs_in is not None:
+        if not isinstance(raw_legs_in, list) or not (2 <= len(raw_legs_in) <= MAX_LEGS):
+            return _resp(400, {"error": f"legs must be an array of 2 to {MAX_LEGS} leg objects."})
+        for idx, lg in enumerate(raw_legs_in):
+            if not isinstance(lg, dict) or not str(lg.get("train") or "").strip():
+                return _resp(400, {"error": f"legs[{idx}].train must be a non-empty train identifier."})
+        if raw_transfers_in is not None:
+            if not isinstance(raw_transfers_in, list) or len(raw_transfers_in) != len(raw_legs_in) - 1:
+                return _resp(400, {"error": f"transfers must be an array of {len(raw_legs_in) - 1} objects."})
+            for idx, tr in enumerate(raw_transfers_in):
+                if not isinstance(tr, dict):
+                    return _resp(400, {"error": f"transfers[{idx}] must be an object."})
+                st_code = str(tr.get("station") or "").strip().upper()
+                if not st_code or not _STATION_RE.fullmatch(st_code):
+                    return _resp(400, {"error": f"transfers[{idx}].station must be a valid station code."})
+            t0 = raw_transfers_in[0]
+            t0_stn = str(t0["station"]).strip().upper()
+            t0_dest = str(
+                t0.get("destStn")
+                or (raw_transfers_in[1]["station"] if len(raw_transfers_in) > 1 else None)
+                or raw_legs_in[1].get("destStn")
+                or body.get("destStn")
+                or ""
+            ).strip().upper()
+            extra_transfers_spec = list(raw_transfers_in[1:])
+        else:
+            t0_stn = str(raw_legs_in[0].get("destStn") or raw_legs_in[0].get("transferStn") or body.get("transferStn") or "").strip().upper()
+            t0_dest = str(raw_legs_in[1].get("destStn") or body.get("destStn") or "").strip().upper()
+            for idx in range(1, len(raw_legs_in) - 1):
+                st_code = str(raw_legs_in[idx].get("destStn") or raw_legs_in[idx].get("transferStn") or "").strip().upper()
+                if not st_code or not _STATION_RE.fullmatch(st_code):
+                    return _resp(400, {"error": f"legs[{idx}].destStn must be a valid transfer station code."})
+                extra_transfers_spec.append({"station": st_code})
+        if not t0_stn or not _STATION_RE.fullmatch(t0_stn):
+            return _resp(400, {"error": "First transfer station must be a valid station code."})
+        if not t0_dest or not _STATION_RE.fullmatch(t0_dest):
+            return _resp(400, {"error": "Destination station must be a valid station code."})
+        body = {
+            **body,
+            "leg1": dict(raw_legs_in[0]),
+            "leg2": dict(raw_legs_in[1]),
+            "transferStn": t0_stn,
+            "destStn": t0_dest,
+        }
+        extra_legs_spec = [dict(x) for x in raw_legs_in[2:]]
 
     transfer_stn = str(body.get("transferStn", "CNB")).strip().upper()
     dest_stn = str(body.get("destStn", "PRYJ")).strip().upper()
@@ -300,6 +467,18 @@ def _create_trip(
     provider = str(body.get("provider", "sim")).strip().lower()
     if provider not in ("sim", "http", "railradar"):
         return _resp(400, {"error": "provider must be 'sim', 'http', or 'railradar'."})
+
+    if extra_legs_spec:
+        pre_err = _prevalidate_extra_legs(
+            extra_legs_spec,
+            extra_transfers_spec,
+            transfer_stn,
+            dest_stn,
+            provider,
+            prev_leg_sched_arr=leg2.get("schedArr"),
+        )
+        if pre_err is not None:
+            return pre_err
 
     # In live RailRadar mode, automatically resolve schedules, platforms, and real route GPS coordinates
     auto_leg1: Dict[str, Any] = {}
@@ -532,12 +711,123 @@ def _create_trip(
     if "originatesAtTransfer" in leg2:
         leg2_item["originatesAtTransfer"] = bool(leg2["originatesAtTransfer"])
 
+    transfer0: Dict[str, Any] = {
+        "index": 0,
+        "fromLeg": 0,
+        "toLeg": 1,
+        "station": transfer_stn,
+        "destStn": dest_stn,
+        "arrMinOfDay": arr_min,
+        "depMinOfDay": dep_min,
+        "gapMin": gap_min,
+        "mctMin": mct_min,
+        "crossesMidnight": crosses_midnight,
+        "state": "UNKNOWN",
+        "riskScore": None,
+        "riskScoreRange": None,
+        "uncertaintyLevel": UncertaintyLevel.INSUFFICIENT_DATA.value,
+        "confidence": ConfidenceLevel.UNAVAILABLE.value,
+        "disrupted": False,
+        "isCalibratedProbability": False,
+    }
+    legs_list: List[Dict[str, Any]] = [leg1_item, leg2_item]
+    transfers_list: List[Dict[str, Any]] = [transfer0]
+
+    prev_dep_min = dep_min
+    prev_date_obj = date.fromisoformat(leg2_date_str)
+    prev_board_stn = transfer_stn
+    for idx, (ex_leg, ex_tr) in enumerate(zip(extra_legs_spec, extra_transfers_spec), start=2):
+        ex_train = str(ex_leg.get("train") or "").strip()
+        if provider == "railradar" and not _TRAIN_NO_RE.fullmatch(ex_train):
+            return _resp(400, {"error": f"legs[{idx}].train must be 3-10 alphanumeric characters for live tracking."})
+        tr_stn = str(ex_tr.get("station") or "").strip().upper()
+        if not tr_stn or not _STATION_RE.fullmatch(tr_stn):
+            return _resp(400, {"error": f"transfers[{idx - 1}].station must be a valid station code."})
+        if tr_stn == prev_board_stn:
+            return _resp(400, {"error": f"transfers[{idx - 1}].station must differ from the preceding transfer station."})
+        next_dest = str(
+            ex_tr.get("destStn")
+            or (extra_transfers_spec[idx - 1]["station"] if (idx - 1) < len(extra_transfers_spec) else None)
+            or ex_leg.get("destStn")
+            or dest_stn
+        ).strip().upper()
+        if not next_dest or not _STATION_RE.fullmatch(next_dest) or next_dest == tr_stn:
+            return _resp(400, {"error": f"legs[{idx}] must have a valid destination differing from {tr_stn}."})
+        auto_ex: Dict[str, Any] = {}
+        if provider == "railradar":
+            auto_ex, err_resp = _enrich_extra_leg_railradar(ex_train, tr_stn, next_dest, user_id)
+            if err_resp is not None:
+                return err_resp
+            auto_ex = auto_ex or {}
+        raw_arr = str(ex_tr.get("schedArr") or legs_list[-1].get("schedArr") or "16:00").strip()
+        raw_dep = str(ex_tr.get("schedDep") or ex_leg.get("schedDep") or auto_ex.get("schedDep") or "16:45").strip()
+        try:
+            ex_arr_min = _parse_hhmm(raw_arr)
+            ex_dep_min = _parse_hhmm(raw_dep)
+        except ValueError as exc:
+            return _resp(400, {"error": f"Invalid time on transfer {idx - 1}: {exc}"})
+        if ex_arr_min < prev_dep_min:
+            prev_date_obj = prev_date_obj + timedelta(days=1)
+        ex_crosses = ex_dep_min < ex_arr_min
+        ex_gap = (ex_dep_min + 1440 - ex_arr_min) if ex_crosses else (ex_dep_min - ex_arr_min)
+        if ex_gap <= 0 or ex_gap > 720:
+            return _resp(400, {"error": f"Transfer {idx - 1} gap at {tr_stn} must be between 1 and 720 minutes."})
+        ex_leg_date_obj = prev_date_obj + timedelta(days=1) if ex_crosses else prev_date_obj
+        if ex_leg.get("date"):
+            try:
+                ex_leg_date_obj = date.fromisoformat(str(ex_leg["date"]).strip())
+            except ValueError:
+                return _resp(400, {"error": f"legs[{idx}].date must be YYYY-MM-DD."})
+        ex_mct = round(float(stations.get(tr_stn, {}).get("mctMin", 20)) * PROFILE_MULTIPLIERS[profile], 1)
+        ex_item: Dict[str, Any] = {
+            **auto_ex,
+            "train": ex_train,
+            "date": ex_leg_date_obj.isoformat(),
+            "schedDep": raw_dep,
+            "destStn": next_dest,
+        }
+        if ex_leg.get("schedArr") or auto_ex.get("schedArr"):
+            ex_item["schedArr"] = str(ex_leg.get("schedArr") or auto_ex.get("schedArr"))[:5]
+        if ex_leg.get("origin"):
+            ex_item["origin"] = str(ex_leg["origin"]).strip().upper()
+        if isinstance(ex_leg.get("routeStations"), list) and ex_leg["routeStations"]:
+            ex_item["routeStations"] = [str(s).strip().upper() for s in ex_leg["routeStations"] if str(s).strip()]
+        legs_list[-1]["schedArr"] = raw_arr
+        legs_list[-1]["destStn"] = tr_stn
+        legs_list.append(ex_item)
+        transfers_list.append(
+            {
+                "index": idx - 1,
+                "fromLeg": idx - 1,
+                "toLeg": idx,
+                "station": tr_stn,
+                "destStn": next_dest,
+                "arrMinOfDay": ex_arr_min,
+                "depMinOfDay": ex_dep_min,
+                "gapMin": ex_gap,
+                "mctMin": ex_mct,
+                "crossesMidnight": ex_crosses,
+                "state": "UNKNOWN",
+                "riskScore": None,
+                "riskScoreRange": None,
+                "uncertaintyLevel": UncertaintyLevel.INSUFFICIENT_DATA.value,
+                "confidence": ConfidenceLevel.UNAVAILABLE.value,
+                "disrupted": False,
+                "isCalibratedProbability": False,
+            }
+        )
+        prev_dep_min = ex_dep_min
+        prev_date_obj = ex_leg_date_obj
+        prev_board_stn = tr_stn
+
     item = {
         "tripId": trip_id,
         **({"userId": user_id} if user_id else {}),
         "email": email,
         "leg1": leg1_item,
         "leg2": leg2_item,
+        "legs": legs_list,
+        "transfers": transfers_list,
         **({"delayCorrelation": delay_correlation} if delay_correlation is not None else {}),
         "crossesMidnight": crosses_midnight,
         "transferStn": transfer_stn,
@@ -556,6 +846,9 @@ def _create_trip(
         "dropFeedLeg2": False,
         "status": "ACTIVE",
         "state": "UNKNOWN",
+        "overallState": "UNKNOWN",
+        "overallRiskScore": None,
+        "overallRiskKind": "worst_transfer_heuristic",
         "alertedState": "UNKNOWN",
         "lastP": None,
         "riskScore": None,
@@ -587,7 +880,9 @@ def _create_trip(
         "expiresAt": int((now_utc + timedelta(days=1)).timestamp()),
     }
 
-    end_utc = _compute_schedule_end_utc(now_utc, provider, leg2_date_str, dep_min)
+    last_leg_date = str(legs_list[-1].get("date") or leg2_date_str)
+    last_dep_min = int(transfers_list[-1].get("depMinOfDay", dep_min))
+    end_utc = _compute_schedule_end_utc(now_utc, provider, last_leg_date, last_dep_min)
     expires_utc = max(now_utc + timedelta(days=1), end_utc + timedelta(hours=12))
     item["expiresAt"] = int(expires_utc.timestamp())
 
@@ -672,7 +967,9 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
     cautious_arr = float(t["arrMinOfDay"]) + cautious_eta_delay(float(mu), float(sd))
     uncertain = str(t.get("uncertaintyLevel", "")) in ("HIGH", "INSUFFICIENT_DATA")
     if str(t.get("provider", "sim")) == "railradar" and dest:
-        if not _check_railradar_rate_limit(user_id):
+        from common.railradar import is_trains_between_cached, recommend_trains_between
+
+        if not is_trains_between_cached(stn, dest) and not _check_railradar_rate_limit(user_id):
             fallback = recommend_services(
                 TIMETABLE,
                 stn,
@@ -687,25 +984,19 @@ def _lookup_recommendations(t: Dict[str, Any], user_id: Optional[str] = None) ->
                 "Live backup-train lookup was temporarily rate-limited; showing fallback timetable data if available."
             ]
             return fallback
-        from common.railradar import fetch_trains_between
 
-        live_opts = fetch_trains_between(
+        live_res = recommend_trains_between(
             stn,
             dest,
             eta_min_of_day=cautious_arr,
             mct_min=float(t["mctMin"]),
             exclude_train=str(t["leg2"]["train"]),
             k=3,
+            base_date=str(t["leg1"]["date"]) if t.get("leg1", {}).get("date") else None,
+            feeder_eta_uncertain=uncertain,
         )
-        if live_opts:
-            return RecommendationResult(
-                options=live_opts,
-                station=stn,
-                destination=dest,
-                coverageStatus="LIVE_RAILRADAR",
-                explanation=f"Real connecting trains from {stn} to {dest} via RailRadar schedule.",
-                warnings=["Verify live seat availability and platform changes on official IRCTC/NTES channels."],
-            )
+        if live_res.options:
+            return live_res
     return recommend_services(
         TIMETABLE,
         stn,
@@ -759,7 +1050,7 @@ def _list_trips(user_id: Optional[str]) -> Dict[str, Any]:
     return _resp(200, {"trips": items})
 
 
-def _get_trip(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def _get_trip(trip_id: str, user_id: Optional[str] = None, transfer_index: Optional[int] = None) -> Dict[str, Any]:
     t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
     if not t:
         return _resp(404, {"error": "Trip not found"})
@@ -767,9 +1058,52 @@ def _get_trip(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
         return _resp(403, {"error": "Forbidden"})
 
     snaps = _fetch_latest_snapshots(trip_id)
+    alerts = [s for s in snaps if s.get("alert")]
+    transfers = t.get("transfers") if isinstance(t.get("transfers"), list) else []
+    legs = t.get("legs") if isinstance(t.get("legs"), list) else []
+
+    if len(transfers) > 1 and len(legs) >= len(transfers) + 1:
+        transfer_recs: List[Dict[str, Any]] = []
+        for idx, tr in enumerate(transfers):
+            view = {
+                **t,
+                "transferStn": tr.get("station", t["transferStn"]),
+                "destStn": tr.get("destStn", t.get("destStn")),
+                "arrMinOfDay": tr.get("arrMinOfDay", t["arrMinOfDay"]),
+                "mctMin": tr.get("mctMin", t["mctMin"]),
+                "leg1": legs[idx],
+                "leg2": legs[idx + 1],
+                "mu": tr.get("mu") if idx > 0 else t.get("mu"),
+                "sigma": tr.get("sigma") if idx > 0 else t.get("sigma"),
+                "uncertaintyLevel": tr.get("uncertaintyLevel", t.get("uncertaintyLevel")),
+                "leg1DataStatus": tr.get("leg1DataStatus", t.get("leg1DataStatus")),
+            }
+            transfer_recs.append(_lookup_recommendations(view, user_id=user_id).to_dict())
+        if transfer_index is not None and 0 <= transfer_index < len(transfers):
+            sel_idx = transfer_index
+        else:
+            sel_idx = max(
+                range(len(transfers)),
+                key=lambda i: (
+                    _OVERALL_STATE_RANK.get(str(transfers[i].get("state", "UNKNOWN")), 0),
+                    float(transfers[i]["riskScore"]) if transfers[i].get("riskScore") is not None else -1.0,
+                ),
+            )
+        sel_rec = transfer_recs[sel_idx]
+        return _resp(
+            200,
+            {
+                "trip": t,
+                "snapshots": snaps,
+                "alerts": alerts,
+                "options": sel_rec.get("options", []),
+                "recommendations": sel_rec,
+                "transferRecommendations": transfer_recs,
+                "selectedTransferIndex": sel_idx,
+            },
+        )
 
     rec = _lookup_recommendations(t, user_id=user_id)
-    alerts = [s for s in snaps if s.get("alert")]
     return _resp(
         200,
         {
@@ -881,6 +1215,81 @@ def _delete_trip(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
     return _resp(200, {"tripId": trip_id, "status": "ENDED"})
 
 
+def _resolve_station_coords_from_trip(trip: Dict[str, Any], stn: str) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+    """Extract `(lat, lon, name)` for `stn` from a trip's leg routeCoords or mapStops."""
+    leg_objs: List[Any] = []
+    for k in ("leg1", "leg2"):
+        if isinstance(trip.get(k), dict):
+            leg_objs.append(trip[k])
+    if isinstance(trip.get("legs"), list):
+        leg_objs.extend(trip["legs"])
+    for leg in leg_objs:
+        if not isinstance(leg, dict):
+            continue
+        rc = leg.get("routeCoords")
+        if isinstance(rc, dict) and isinstance(rc.get(stn), dict):
+            entry = rc[stn]
+            if entry.get("lat") is not None and entry.get("lon") is not None:
+                return float(entry["lat"]), float(entry["lon"]), str(entry.get("name") or stn)
+        for st in leg.get("mapStops") or []:
+            if isinstance(st, dict) and str(st.get("code", "")).upper() == stn:
+                if st.get("lat") is not None and st.get("lon") is not None:
+                    return float(st["lat"]), float(st["lon"]), str(st.get("name") or stn)
+    return None, None, None
+
+
+def _hotels_route(event: Dict[str, Any], user_id: Optional[str]) -> Dict[str, Any]:
+    from common.hotels import DEFAULT_LIMIT, DEFAULT_RADIUS_M, find_nearby_hotels
+
+    path_params = event.get("pathParameters") or {}
+    qs = event.get("queryStringParameters") or {}
+    stn = str(path_params.get("station", "")).strip().upper()
+    if not stn or not _STATION_RE.fullmatch(stn):
+        return _resp(400, {"error": "Valid station code is required (2-10 alphanumeric characters)."})
+
+    radius = DEFAULT_RADIUS_M
+    if "radius" in qs and qs["radius"] is not None and str(qs["radius"]).strip() != "":
+        try:
+            radius = int(str(qs["radius"]).strip())
+        except ValueError:
+            return _resp(400, {"error": "radius must be an integer (meters)."})
+    limit = DEFAULT_LIMIT
+    if "limit" in qs and qs["limit"] is not None and str(qs["limit"]).strip() != "":
+        try:
+            limit = int(str(qs["limit"]).strip())
+        except ValueError:
+            return _resp(400, {"error": "limit must be an integer."})
+
+    # Never accept arbitrary client-supplied lat/lon (prevents open Overpass proxy abuse).
+    stations = load_stations()
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    stn_name: Optional[str] = None
+    if stn in stations:
+        lat = float(stations[stn]["lat"])
+        lon = float(stations[stn]["lon"])
+        stn_name = str(stations[stn].get("name") or stn)
+    else:
+        trip_id = str(qs.get("tripId") or "").strip()
+        if trip_id:
+            if trip_id.startswith(RATE_LIMIT_PREFIX):
+                return _resp(404, {"error": "Trip not found"})
+            trip_item = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
+            if not trip_item:
+                return _resp(404, {"error": "Trip not found"})
+            if not _is_owner(trip_item, user_id):
+                return _resp(403, {"error": "Forbidden"})
+            lat, lon, stn_name = _resolve_station_coords_from_trip(_clean(trip_item), stn)
+
+    if lat is None or lon is None:
+        return _resp(200, find_nearby_hotels(stn, None, None, station_name=stn_name, radius_m=radius, limit=limit))
+
+    if not _check_overpass_rate_limit(user_id):
+        return _resp(429, {"error": "Too many nearby hotel lookup requests. Please wait a minute."})
+
+    return _resp(200, find_nearby_hotels(stn, lat, lon, station_name=stn_name, radius_m=radius, limit=limit))
+
+
 def _list_scenarios() -> Dict[str, Any]:
     items = []
     for p in sorted(SCENARIO_DIR.glob("*.json")):
@@ -923,6 +1332,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             if not _STATION_RE.fullmatch(stn):
                 return _resp(400, {"error": "Valid station code is required (2-10 alphanumeric characters)."})
             return _resp(200, get_corridor_fog(stn, enable_live=True))
+        if method == "GET" and path.startswith("/hotels/"):
+            return _hotels_route(event, user_id=user_id)
         if method == "GET" and path.startswith("/railradar/train/"):
             from common.railradar import fetch_live_train, fetch_train_schedule
 
@@ -959,7 +1370,14 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         if "id" in path_params and str(path_params["id"]).startswith(RATE_LIMIT_PREFIX):
             return _resp(404, {"error": "Trip not found"})
         if method == "GET" and "id" in path_params and not path.endswith("/tick"):
-            return _get_trip(path_params["id"], user_id=user_id)
+            qs = event.get("queryStringParameters") or {}
+            ti = None
+            if qs.get("transferIndex") not in (None, ""):
+                try:
+                    ti = int(str(qs["transferIndex"]).strip())
+                except ValueError:
+                    return _resp(400, {"error": "transferIndex must be an integer."})
+            return _get_trip(path_params["id"], user_id=user_id, transfer_index=ti)
         if method == "PATCH" and "id" in path_params:
             return _patch_trip(path_params["id"], body, user_id=user_id)
         if method == "DELETE" and "id" in path_params:

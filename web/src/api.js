@@ -55,6 +55,14 @@ export const api = {
   health: () => req("/health"),
   scenarios: () => req("/scenarios"),
   weather: (stn) => req(`/weather/${encodeURIComponent(stn)}`),
+  hotels: (stn, { tripId, radius, limit } = {}) => {
+    const qs = new URLSearchParams();
+    if (tripId) qs.set("tripId", tripId);
+    if (radius !== undefined && radius !== null) qs.set("radius", String(radius));
+    if (limit !== undefined && limit !== null) qs.set("limit", String(limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return req(`/hotels/${encodeURIComponent(stn)}${suffix}`);
+  },
   railradarTrain: (number, withLive = true) =>
     req(`/railradar/train/${encodeURIComponent(number)}${withLive ? "?live=1" : ""}`),
   listTrips: () => req("/trips"),

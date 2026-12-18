@@ -45,9 +45,16 @@ def render_alert(
     recommendation_note: Optional[str] = None,
     weather_warning: Optional[str] = None,
     weather_is_partial: bool = False,
+    platform_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str]:
     head = HEADLINES.get(state, "Connection update")
-    if state == "DISRUPTED":
+    if why.startswith("platform changed:") and platform_changes:
+        summary = ", ".join(
+            f"Train {pc.get('train', '?')} (PF {pc.get('from', '?')} → PF {pc.get('to', '?')})"
+            for pc in platform_changes
+        )
+        subject = f"Fog Mode: Platform change — {summary}"
+    elif state == "DISRUPTED":
         subject = f"Fog Mode: {head} (DISRUPTED)"
     elif p is not None:
         pct = round(p * 100)
@@ -108,6 +115,18 @@ def render_alert(
         )
     if why.startswith("feed silent"):
         lines.append("Train updates have been silent for 45+ minutes, so this estimate is less certain.")
+    if platform_changes:
+        kind_labels = {
+            "observed": "live observation",
+            "estimated": "estimated — confirm on station boards",
+            "simulated": "simulated",
+        }
+        for pc in platform_changes:
+            k_lbl = kind_labels.get(str(pc.get("kind") or "").lower(), "unverified source")
+            lines.append(
+                f"Platform change ({k_lbl}): Train {pc.get('train', '?')} at {pc.get('station', trip.get('transferStn', '?'))} "
+                f"moved from PF {pc.get('from', '?')} to PF {pc.get('to', '?')} — verify on station display boards."
+            )
     if state in ("AT_RISK", "CRITICAL", "DISRUPTED"):
         if options:
             parts = []

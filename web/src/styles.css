@@ -968,3 +968,62 @@ details.diag-box summary {
   font-size: 0.76rem;
   border: 1px solid #fecaca;
 }
+
+.platform-change-banner {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: #fef3c7;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+  font-size: 0.76rem;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.transfer-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.transfer-tab {
+  font-size: 0.74rem;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: var(--navy);
+  cursor: pointer;
+}
+
+.transfer-tab.active {
+  background: var(--navy);
+  color: #fff;
+  border-color: var(--navy);
+}
+
+.hotel-disclaimer {
+  font-size: 0.72rem;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+  margin-bottom: 6px;
+}
+
+.hotel-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.hotel-item:last-of-type {
+  border-bottom: none;
+}

@@ -16,6 +16,40 @@ export function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
 }
 
+export function formatPlatformChangeKind(kind) {
+  const k = String(kind || "").toLowerCase();
+  if (k === "observed") return "Live observation";
+  if (k === "estimated") return "Estimated — verify on station board";
+  if (k === "simulated") return "Simulated";
+  return "Unverified";
+}
+
+export function getTransferPlatformChanges(platformChanges, transferIndex = 0) {
+  const list = Array.isArray(platformChanges) ? platformChanges : [];
+  const idx = Number.isInteger(transferIndex) && transferIndex > 0 ? transferIndex : 0;
+  const arrKey = idx === 0 ? "leg1" : `leg${idx + 1}_arr_t${idx}`;
+  const depKey = `leg${idx + 2}`;
+  const latestFor = (key) => {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i]?.leg === key) return list[i];
+    }
+    return null;
+  };
+  return { arriving: latestFor(arrKey), departing: latestFor(depKey) };
+}
+
+export function getSafeHttpUrl(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const s = raw.trim();
+  try {
+    const u = new URL(s);
+    if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export const PROFILE_MULTIPLIERS = {
   easy: 0.75,
   normal: 1.0,

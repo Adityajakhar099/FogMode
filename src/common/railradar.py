@@ -100,11 +100,14 @@ def _parse_iso_epoch(ts: Optional[str]) -> Optional[float]:
 
 
 def _hhmm_to_min(val: Optional[str]) -> Optional[int]:
-    if not val or ":" not in val:
+    if not val or not isinstance(val, str) or ":" not in val:
         return None
     try:
         hh, mm = val.strip().split(":")[:2]
-        return int(hh) * 60 + int(mm)
+        h_i, m_i = int(hh), int(mm)
+        if h_i < 0 or h_i >= 24 or m_i < 0 or m_i >= 60:
+            return None
+        return h_i * 60 + m_i
     except ValueError:
         return None
 
@@ -151,7 +154,7 @@ def fetch_live_train(
     if halt:
         platform = halt.get("platform")
         provenance = str(halt.get("provenance") or ("observed" if data.get("isLive") else "estimated"))
-        if leg == "leg1":
+        if leg in ("leg1", "arrival"):
             raw_d = halt.get("delayArrival")
             sched_iso = halt.get("scheduledArrival") or halt.get("scheduledDeparture")
         else:
@@ -240,6 +243,127 @@ def fetch_train_schedule(train_no: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def is_trains_between_cached(from_stn: str, to_stn: str) -> bool:
+    """Return True if the RailRadar trains-between response is warm in the local TTL cache."""
+    f_code = urllib.parse.quote(str(from_stn or "").strip().upper(), safe="")
+    t_code = urllib.parse.quote(str(to_stn or "").strip().upper(), safe="")
+    if not f_code or not t_code:
+        return False
+    cached = _RESP_CACHE.get(f"/trains/between/{f_code}/{t_code}")
+    return bool(cached and (time.time() - cached[0]) < STATIC_CACHE_TTL_S)
+
+
+def recommend_trains_between(
+    from_stn: str,
+    to_stn: str,
+    eta_min_of_day: float,
+    mct_min: float,
+    exclude_train: Optional[str] = None,
+    k: int = 3,
+    base_date: Optional[str] = None,
+    status_lookup: Optional[Any] = None,
+    now_min: Optional[float] = None,
+    feeder_eta_uncertain: bool = False,
+    rank_weights: Optional[Dict[str, float]] = None,
+):
+    """Fetch and normalize RailRadar trains-between through `common.recommend`.
+
+    Returns a `RecommendationResult` with full schema parity, deduplication,
+    malformed-row counting, midnight/multi-day rollover, and composite ranking.
+    Never fetches live status for every candidate; unverified candidates stay
+    explicitly unverified (`statusVerified=False`, `operationalStatus="UNKNOWN"`).
+    """
+    from common.recommend import DEFAULT_SAFETY_MARGIN_MIN, RecommendationResult, normalize_and_recommend_rows
+
+    f_code_raw = str(from_stn or "").strip().upper()
+    t_code_raw = str(to_stn or "").strip().upper()
+    eta_f = _finite_float_opt(eta_min_of_day)
+    mct_f = _finite_float_opt(mct_min)
+    if eta_f is None or mct_f is None or mct_f < 0.0:
+        return RecommendationResult(
+            station=f_code_raw,
+            destination=t_code_raw or None,
+            coverageStatus="UNAVAILABLE",
+            source="railradar-live",
+            isDemoTimetable=False,
+            emptyReason="invalid_eta_or_mct",
+            explanation="Backup train recommendations could not be calculated because arrival ETA or transfer time is invalid.",
+            warnings=["Invalid arrival ETA or minimum connection time."],
+        )
+
+    f_code = urllib.parse.quote(f_code_raw, safe="")
+    t_code = urllib.parse.quote(t_code_raw, safe="")
+    data = _get_json(f"/trains/between/{f_code}/{t_code}", ttl_s=STATIC_CACHE_TTL_S)
+    if not data or not isinstance(data.get("trains"), list):
+        return RecommendationResult(
+            station=f_code_raw,
+            destination=t_code_raw or None,
+            coverageStatus="UNAVAILABLE",
+            source="railradar-live",
+            isDemoTimetable=False,
+            emptyReason="railradar_unavailable",
+            explanation=f"Live schedule lookup from {f_code_raw} to {t_code_raw} is currently unavailable.",
+            warnings=["RailRadar trains-between endpoint returned no data."],
+        )
+
+    raw_rows: List[Dict[str, Any]] = []
+    pre_malformed = 0
+    for row in data["trains"]:
+        if not isinstance(row, dict):
+            pre_malformed += 1
+            continue
+        tr = row.get("train")
+        frm = row.get("from")
+        to = row.get("to")
+        if not isinstance(tr, dict) or not isinstance(frm, dict):
+            pre_malformed += 1
+            continue
+        to = to if isinstance(to, dict) else {}
+        tno = str(tr.get("number", "")).strip()
+        dep_min = _hhmm_to_min(frm.get("departure"))
+        if not tno or dep_min is None or dep_min < 0 or dep_min >= 1440:
+            pre_malformed += 1
+            continue
+        name = str(tr.get("name") or tno).strip() or tno
+        dest_code = str(to.get("code") or t_code_raw).strip().upper()
+        raw_rows.append(
+            {
+                "station": f_code_raw,
+                "train": tno,
+                "name": name,
+                "depMin": dep_min,
+                "destination": dest_code,
+                "stops": [t_code_raw] if t_code_raw and dest_code != t_code_raw else [],
+                "isDemo": False,
+                "arrLabel": str(to.get("arrival") or ""),
+                "durationMin": row.get("duration"),
+            }
+        )
+
+    return normalize_and_recommend_rows(
+        raw_rows=raw_rows,
+        station=f_code_raw,
+        eta_min_of_day=eta_f,
+        mct_min=mct_f,
+        destination=t_code_raw or None,
+        exclude_train=exclude_train,
+        k=k,
+        safety_margin_min=DEFAULT_SAFETY_MARGIN_MIN,
+        status_lookup=status_lookup,
+        now_min=now_min,
+        base_date=base_date,
+        source="railradar-live",
+        is_demo_timetable=False,
+        feeder_eta_uncertain=feeder_eta_uncertain,
+        pre_malformed_count=pre_malformed,
+        rank_weights=rank_weights,
+        coverage_status_override="LIVE_RAILRADAR",
+        kind_override="live-timetable",
+        include_legacy_flags=True,
+        extra_warnings=["Verify live seat availability and platform changes on official IRCTC/NTES channels."],
+    )
+
+
 def fetch_trains_between(
     from_stn: str,
     to_stn: str,
@@ -247,81 +371,19 @@ def fetch_trains_between(
     mct_min: float,
     exclude_train: Optional[str] = None,
     k: int = 3,
+    base_date: Optional[str] = None,
+    status_lookup: Optional[Any] = None,
+    now_min: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-    """Fetch real catchable connecting trains between two stations from RailRadar.
-
-    Handles midnight and multi-day delays (`eta_min_of_day >= 1440`) and emits keys
-    compatible with `common.recommend` (`isDemoData`, `statusVerified`,
-    `isConfirmedService`, `dayOffset`) while retaining legacy `isDemo`/`verified`.
-    """
-    eta_f = _finite_float_opt(eta_min_of_day)
-    mct_f = _finite_float_opt(mct_min)
-    if eta_f is None or mct_f is None or mct_f < 0.0:
-        return []
-    f_code = urllib.parse.quote(str(from_stn).strip().upper(), safe="")
-    t_code = urllib.parse.quote(str(to_stn).strip().upper(), safe="")
-    data = _get_json(f"/trains/between/{f_code}/{t_code}", ttl_s=STATIC_CACHE_TTL_S)
-    if not data:
-        return []
-
-    eta_int = int(eta_f)
-    earliest = int(eta_f + mct_f)
-    base_day = earliest // 1440
-    excl = str(exclude_train).strip() if exclude_train else None
-    candidates: List[Dict[str, Any]] = []
-    safety_margin = 15.0
-
-    for row in data.get("trains") or []:
-        tr = row.get("train") or {}
-        frm = row.get("from") or {}
-        to = row.get("to") or {}
-        tno = str(tr.get("number", "")).strip()
-        if not tno or (excl and tno == excl):
-            continue
-        dep_min = _hhmm_to_min(frm.get("departure"))
-        if dep_min is None:
-            continue
-        # Handle midnight and multi-day rollover within the next 18 hours
-        adj_dep = base_day * 1440 + dep_min
-        if adj_dep < earliest:
-            adj_dep += 1440
-        day_offset = adj_dep // 1440
-        wait = adj_dep - eta_int
-        margin = adj_dep - earliest
-        if margin < 0 or wait > 1080:
-            continue
-        dep_str = str(frm.get("departure") or "")
-        dep_label = f"{dep_str} (+{day_offset}d)" if day_offset > 0 and dep_str else dep_str
-        candidates.append(
-            {
-                "train": tno,
-                "name": tr.get("name", tno),
-                "destination": to.get("code", to_stn),
-                "depMin": dep_min,
-                "depLabel": dep_label,
-                "arrLabel": to.get("arrival", ""),
-                "dayOffset": day_offset,
-                "nextDay": day_offset > 0,
-                "durationMin": row.get("duration"),
-                "waitMin": wait,
-                "marginOverMctMin": margin,
-                "mctMin": round(mct_f, 1),
-                "recommendedSafetyMarginMin": safety_margin,
-                "marginStatus": "COMFORTABLE" if margin >= safety_margin else "TIGHT",
-                "isDemo": False,
-                "isDemoData": False,
-                "verified": False,
-                "statusVerified": False,
-                "statusStale": False,
-                "statusClockSkew": False,
-                "isConfirmedService": False,
-                "dataConfidence": "LOW",
-                "uncertaintyLabels": ["live_backup_status_unverified"],
-                "source": "railradar-live",
-                "kind": "live-timetable",
-                "advisory": "RailRadar schedule — live running status, seat availability & platform not verified here.",
-            }
-        )
-
-    candidates.sort(key=lambda x: x["waitMin"])
-    return candidates[:k]
+    """Backward-compatible list wrapper around `recommend_trains_between`."""
+    return recommend_trains_between(
+        from_stn=from_stn,
+        to_stn=to_stn,
+        eta_min_of_day=eta_min_of_day,
+        mct_min=mct_min,
+        exclude_train=exclude_train,
+        k=k,
+        base_date=base_date,
+        status_lookup=status_lookup,
+        now_min=now_min,
+    ).options

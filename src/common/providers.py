@@ -87,7 +87,12 @@ class SimulatorProvider(StatusProvider):
         if leg == "leg2" and trip.get("dropFeedLeg2"):
             return None
 
-        key = "reports" if leg == "leg1" else "leg2Reports"
+        if leg == "leg1":
+            key = "reports"
+        elif leg == "leg2":
+            key = "leg2Reports"
+        else:
+            key = f"{leg}Reports"
         visible = [r for r in self.scenario.get(key, []) if r["t"] <= now_min]
         if not visible:
             return None
@@ -106,6 +111,8 @@ class SimulatorProvider(StatusProvider):
             rep["terminated_at"] = str(r["terminatedAt"]).upper()
         if r.get("terminatedBeforeTransfer") is not None:
             rep["terminated_before_transfer"] = bool(r["terminatedBeforeTransfer"])
+        if r.get("platform") is not None:
+            rep["platform"] = r["platform"]
         return rep
 
 
@@ -160,6 +167,8 @@ class HttpProvider(StatusProvider):
                 rep["terminated_at"] = str(data["terminated_at"]).upper()
             if data.get("terminated_before_transfer") is not None:
                 rep["terminated_before_transfer"] = bool(data["terminated_before_transfer"])
+            if data.get("platform") is not None:
+                rep["platform"] = data["platform"]
             return rep
         except Exception:
             # Degrade gracefully: staleness widens sigma instead of crashing

@@ -186,6 +186,71 @@ def test_fetch_trains_between_multiday_rollover_and_canonical_keys():
     assert rr.fetch_trains_between("CNB", "PRYJ", eta_min_of_day=500.0, mct_min=-5.0) == []
 
 
+def test_recommend_trains_between_schema_parity_dedup_malformed_and_status_lookup():
+    from common.recommend import recommend_services_from_csv
+
+    payload = {
+        "success": True,
+        "data": {
+            "trains": [
+                "not-a-dict",
+                {"train": {"number": "", "name": "Missing No"}, "from": {"departure": "15:00"}, "to": {"code": "PRYJ"}},
+                {"train": {"number": "12999", "name": "Bad Time"}, "from": {"departure": "25:99"}, "to": {"code": "PRYJ"}},
+                {"train": {"number": "12310", "name": "Tejas"}, "from": {"departure": "15:30"}, "to": {"code": "PRYJ", "arrival": "17:30"}, "duration": 120},
+                {"train": {"number": "12310", "name": "Tejas Dup"}, "from": {"departure": "15:30"}, "to": {"code": "PRYJ", "arrival": "17:30"}, "duration": 120},
+                {"train": {"number": "12802", "name": "Purushottam"}, "from": {"departure": "16:00"}, "to": {"code": "PRYJ", "arrival": "18:05"}, "duration": 125},
+                {"train": {"number": "12418", "name": "Prayagraj"}, "from": {"departure": "15:10"}, "to": {"code": "PRYJ", "arrival": "17:00"}, "duration": 110},
+            ]
+        },
+    }
+    with patch("urllib.request.urlopen", return_value=_mock_resp(payload)) as mocked:
+        res = rr.recommend_trains_between(
+            "CNB",
+            "PRYJ",
+            eta_min_of_day=840.0,
+            mct_min=20.0,
+            exclude_train="12418",
+            k=5,
+            base_date="2026-12-18",
+        )
+    # Only ONE call to trains-between (never fetches live status per candidate)
+    assert mocked.call_count == 1
+    assert res.coverageStatus == "LIVE_RAILRADAR"
+    assert res.isDemoTimetable is False
+    assert res.excludedCounts.get("malformed_row") == 3
+    assert res.excludedCounts.get("duplicate") == 1
+    assert res.excludedCounts.get("excluded_train") == 1
+    assert [o["train"] for o in res.options] == ["12310", "12802"]
+
+    # Compare against canonical CSV schema keys
+    csv_opt = recommend_services_from_csv("CNB", 840.0, 20.0, destination="PRYJ", k=1, base_date="2026-12-18").options[0]
+    for opt in res.options:
+        for key in csv_opt:
+            assert key in opt, f"Missing canonical key {key!r} on RailRadar option"
+        # Legacy aliases preserved
+        assert opt["isDemo"] is False
+        assert opt["verified"] is False
+        assert opt["isDemoData"] is False
+        assert opt["statusVerified"] is False
+        assert opt["operationalStatus"] == "UNKNOWN"
+        assert opt["departureDate"] == "2026-12-18"
+        assert opt["estimatedDepartureDate"] is None
+        assert opt["arrLabel"] != ""
+        assert opt["durationMin"] > 0
+
+    # Optional status_lookup excludes cancelled backup
+    res_status = rr.recommend_trains_between(
+        "CNB",
+        "PRYJ",
+        eta_min_of_day=840.0,
+        mct_min=20.0,
+        k=5,
+        status_lookup={"12310": {"status": "CANCELLED"}},
+    )
+    assert "12310" not in [o["train"] for o in res_status.options]
+    assert res_status.excludedCounts.get("cancelled") == 1
+
+
 def test_railradar_provider_factory_and_clock():
     prov = get_provider({"provider": "railradar"})
     assert isinstance(prov, RailRadarProvider)

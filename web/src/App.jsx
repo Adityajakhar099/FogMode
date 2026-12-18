@@ -50,8 +50,11 @@ import {
   formatDisruptionReason,
   formatMarginBadge,
   formatOptionVerification,
+  formatPlatformChangeKind,
   formatTrainDataStatus,
   formatUncertaintyReason,
+  getSafeHttpUrl,
+  getTransferPlatformChanges,
   isDemoOption,
   isSimulatedTrip,
   STATE_META
@@ -131,6 +134,11 @@ export default function App() {
   const [explaining, setExplaining] = useState(false);
   const [focusTarget, setFocusTarget] = useState("all");
   const [focusSeq, setFocusSeq] = useState(0);
+  const [selectedTransferIdx, setSelectedTransferIdx] = useState(0);
+  const [hotelsData, setHotelsData] = useState(null);
+  const [hotelsLoading, setHotelsLoading] = useState(false);
+  const [hotelsError, setHotelsError] = useState("");
+  const [extraLegs, setExtraLegs] = useState([]);
 
   const focusMap = (target) => {
     setFocusTarget(target);
@@ -323,25 +331,49 @@ export default function App() {
     setExplanation(null);
     setAutoPlay(false);
     try {
-      const res = await api.createTrip({
+      const baseDate = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+      const leg1Payload = {
+        train: train1Data.number || train1No.trim(),
+        boardingStn,
+        date: baseDate,
+        schedArr: liveSchedArr
+      };
+      const leg2Payload = {
+        train: train2Data.number || train2No.trim(),
+        schedDep: liveSchedDep,
+        destStn
+      };
+      let payload = {
         email: email.trim(),
-        leg1: {
-          train: train1Data.number || train1No.trim(),
-          boardingStn,
-          date: new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }),
-          schedArr: liveSchedArr
-        },
-        leg2: {
-          train: train2Data.number || train2No.trim(),
-          schedDep: liveSchedDep
-        },
+        leg1: leg1Payload,
+        leg2: leg2Payload,
         transferStn: interchangeStn,
         destStn,
         profile: pace,
         fog: "light", // fallback only; live Open-Meteo auto-classifies fog along both routes
         provider: "railradar",
         useLiveWeather: true
-      });
+      };
+      if (extraLegs.length > 0) {
+        const legs = [leg1Payload, leg2Payload];
+        const transfers = [{ station: interchangeStn, destStn }];
+        for (const ex of extraLegs) {
+          const exTrain = String(ex.train || "").trim();
+          const exStn = String(ex.transferStn || "").trim().toUpperCase();
+          const exDest = String(ex.destStn || "").trim().toUpperCase();
+          if (!exTrain || !exStn || !exDest || !ex.schedArr || !ex.schedDep) {
+            setError("Please fill train number, transfer station, destination, arrival and departure for every extra leg.");
+            setLoading(false);
+            return;
+          }
+          legs[legs.length - 1] = { ...legs[legs.length - 1], destStn: exStn, schedArr: ex.schedArr };
+          transfers[transfers.length - 1] = { ...transfers[transfers.length - 1], destStn: exStn };
+          legs.push({ train: exTrain, schedDep: ex.schedDep, destStn: exDest });
+          transfers.push({ station: exStn, destStn: exDest, schedArr: ex.schedArr, schedDep: ex.schedDep });
+        }
+        payload = { ...payload, legs, transfers };
+      }
+      const res = await api.createTrip(payload);
       setTripId(res.tripId);
       setSubStatus(res.subscriptionStatus);
       await refreshTrip(res.tripId);
@@ -493,15 +525,83 @@ export default function App() {
     setExplanation(null);
     setSubStatus(null);
     setOfflineMode(false);
+    setHotelsData(null);
+    setHotelsError("");
+    setSelectedTransferIdx(0);
     localStorage.removeItem(CACHE_KEY);
+  };
+
+  useEffect(() => {
+    setHotelsData(null);
+    setHotelsError("");
+    if (typeof data?.selectedTransferIndex === "number") {
+      setSelectedTransferIdx(data.selectedTransferIndex);
+    } else {
+      setSelectedTransferIdx(0);
+    }
+  }, [tripId]);
+
+  const handleLoadHotels = async (stationCode) => {
+    if (!stationCode || hotelsLoading) return;
+    setHotelsLoading(true);
+    setHotelsError("");
+    try {
+      const res = await api.hotels(stationCode, { tripId });
+      setHotelsData(res);
+    } catch (err) {
+      setHotelsError(err?.message || "Could not load nearby hotel locations.");
+    } finally {
+      setHotelsLoading(false);
+    }
   };
 
   const trip = data?.trip;
   const snapshots = data?.snapshots || [];
   const alerts = data?.alerts || [];
-  const options = data?.recommendations?.options || data?.options || [];
+  const transfers = Array.isArray(trip?.transfers) ? trip.transfers : [];
+  const isMultiLeg = transfers.length > 1 && Array.isArray(trip?.legs) && trip.legs.length >= transfers.length + 1;
+  const safeTransferIdx = isMultiLeg ? Math.min(selectedTransferIdx, transfers.length - 1) : 0;
+  const activeTransfer = isMultiLeg ? transfers[safeTransferIdx] : null;
+  const activeTrip =
+    trip && isMultiLeg && safeTransferIdx > 0 && activeTransfer
+      ? {
+          ...trip,
+          leg1: trip.legs[safeTransferIdx],
+          leg2: trip.legs[safeTransferIdx + 1],
+          transferStn: activeTransfer.station || trip.transferStn,
+          destStn: activeTransfer.destStn || trip.destStn,
+          arrMinOfDay: activeTransfer.arrMinOfDay ?? trip.arrMinOfDay,
+          depMinOfDay: activeTransfer.depMinOfDay ?? trip.depMinOfDay,
+          gapMin: activeTransfer.gapMin ?? trip.gapMin,
+          mctMin: activeTransfer.mctMin ?? trip.mctMin,
+          state: activeTransfer.state || trip.state,
+          riskScore: activeTransfer.riskScore,
+          lastP: activeTransfer.riskScore,
+          riskScoreRange: activeTransfer.riskScoreRange,
+          mu: activeTransfer.mu,
+          sigma: activeTransfer.sigma,
+          muConn: activeTransfer.muConn,
+          sigmaConn: activeTransfer.sigmaConn,
+          disrupted: Boolean(activeTransfer.disrupted),
+          disruptionReason: activeTransfer.disruptionReason,
+          leg1DataStatus: activeTransfer.leg1DataStatus,
+          leg2DataStatus: activeTransfer.leg2DataStatus,
+          leg1LiveMeta: trip.legLiveMeta?.[`leg${safeTransferIdx + 1}`] || (safeTransferIdx === 1 ? trip.leg2LiveMeta : null),
+          leg2LiveMeta: trip.legLiveMeta?.[`leg${safeTransferIdx + 2}`] || null
+        }
+      : trip;
+  const activeRec =
+    isMultiLeg && Array.isArray(data?.transferRecommendations) && data.transferRecommendations[safeTransferIdx]
+      ? data.transferRecommendations[safeTransferIdx]
+      : data?.recommendations;
+  const options = activeRec?.options || data?.options || [];
   const isSim = trip ? isSimulatedTrip(trip) : false;
-  const stateMeta = trip ? STATE_META[trip.state] || STATE_META.UNKNOWN : null;
+  const stateMeta = activeTrip ? STATE_META[activeTrip.state] || STATE_META.UNKNOWN : null;
+  const platformChanges = Array.isArray(trip?.platformChanges) ? trip.platformChanges : [];
+  const { arriving: pfChangeLeg1, departing: pfChangeLeg2 } = getTransferPlatformChanges(
+    platformChanges,
+    safeTransferIdx
+  );
 
   const chartData = snapshots.map((s, idx) => ({
     time: isSim ? fmtClock(s.nowMin) : `Check ${idx + 1}`,
@@ -915,6 +1015,78 @@ export default function App() {
                     )}
                   </>
                 )}
+                {extraLegs.map((ex, idx) => (
+                  <div key={idx} className="compact-card" style={{ marginTop: 10, background: "#f8fafc" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                      <strong style={{ fontSize: "0.82rem" }}>Connecting Train {idx + 3}</strong>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() => setExtraLegs((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    <div className="grid-2" style={{ gap: 8 }}>
+                      <input
+                        placeholder="Train # (e.g. 12302)"
+                        value={ex.train}
+                        onChange={(e) =>
+                          setExtraLegs((prev) => prev.map((r, i) => (i === idx ? { ...r, train: e.target.value } : r)))
+                        }
+                      />
+                      <input
+                        placeholder="Transfer stn (e.g. PRYJ)"
+                        value={ex.transferStn}
+                        onChange={(e) =>
+                          setExtraLegs((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, transferStn: e.target.value.toUpperCase() } : r))
+                          )
+                        }
+                      />
+                      <input
+                        placeholder="Destination (e.g. PNBE)"
+                        value={ex.destStn}
+                        onChange={(e) =>
+                          setExtraLegs((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, destStn: e.target.value.toUpperCase() } : r))
+                          )
+                        }
+                      />
+                      <input
+                        type="time"
+                        aria-label={`Leg ${idx + 2} arrival`}
+                        value={ex.schedArr}
+                        onChange={(e) =>
+                          setExtraLegs((prev) => prev.map((r, i) => (i === idx ? { ...r, schedArr: e.target.value } : r)))
+                        }
+                      />
+                      <input
+                        type="time"
+                        aria-label={`Leg ${idx + 3} departure`}
+                        value={ex.schedDep}
+                        onChange={(e) =>
+                          setExtraLegs((prev) => prev.map((r, i) => (i === idx ? { ...r, schedDep: e.target.value } : r)))
+                        }
+                      />
+                    </div>
+                  </div>
+                ))}
+                {extraLegs.length < 2 && (
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    style={{ marginTop: 10 }}
+                    onClick={() =>
+                      setExtraLegs((prev) => [
+                        ...prev,
+                        { train: "", transferStn: destStn || "", destStn: "", schedArr: "17:00", schedDep: "17:45" }
+                      ])
+                    }
+                  >
+                    <PlusCircle size={13} aria-hidden="true" /> Add another connecting train (up to 4 legs)
+                  </button>
+                )}
               </section>
 
               {/* STEP 3: PACE & EMAIL */}
@@ -1063,19 +1235,54 @@ export default function App() {
               </div>
             )}
 
+            {isMultiLeg && (
+              <div className="compact-card" style={{ padding: "10px 12px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+                  <strong style={{ fontSize: "0.8rem", color: "#0B1F3A" }}>
+                    Multi-Leg Journey ({trip.legs.length} legs · {transfers.length} transfers)
+                  </strong>
+                  <span className="badge">
+                    Overall: {trip.overallState || activeTrip.state}
+                    {trip.overallRiskScore != null ? ` (${Math.round(Number(trip.overallRiskScore) * 100)}%)` : ""}
+                  </span>
+                </div>
+                <div className="muted" style={{ fontSize: "0.7rem", marginBottom: 6 }}>
+                  Overall summary is a worst-transfer heuristic, not a joint probability.
+                </div>
+                <div className="transfer-tabs" role="tablist" aria-label="Journey Transfers">
+                  {transfers.map((tr, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      role="tab"
+                      aria-selected={safeTransferIdx === idx}
+                      className={`transfer-tab ${safeTransferIdx === idx ? "active" : ""}`}
+                      onClick={() => {
+                        setSelectedTransferIdx(idx);
+                        setHotelsData(null);
+                        setHotelsError("");
+                      }}
+                    >
+                      T{idx + 1}: {tr.station} ({tr.state || "UNKNOWN"})
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* COMPACT HERO RISK CARD */}
             {(() => {
-              const rawScore = trip.riskScore ?? trip.lastP;
-              const isDisrupted = trip.state === "DISRUPTED";
+              const rawScore = activeTrip.riskScore ?? activeTrip.lastP;
+              const isDisrupted = activeTrip.state === "DISRUPTED";
               const scoreRange =
-                Array.isArray(trip.riskScoreRange) && trip.riskScoreRange.length === 2
-                  ? `${Math.round(Number(trip.riskScoreRange[0]) * 100)}–${Math.round(Number(trip.riskScoreRange[1]) * 100)}%`
+                Array.isArray(activeTrip.riskScoreRange) && activeTrip.riskScoreRange.length === 2
+                  ? `${Math.round(Number(activeTrip.riskScoreRange[0]) * 100)}–${Math.round(Number(activeTrip.riskScoreRange[1]) * 100)}%`
                   : null;
               return (
-                <div className={`risk-banner risk-${trip.state || "UNKNOWN"}`} role="status" aria-live="polite" style={{ padding: "14px 16px", marginBottom: 12 }}>
+                <div className={`risk-banner risk-${activeTrip.state || "UNKNOWN"}`} role="status" aria-live="polite" style={{ padding: "14px 16px", marginBottom: 12 }}>
                   <div style={{ width: "100%" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                      <span className="risk-state">{stateMeta?.label || trip.state}</span>
+                      <span className="risk-state">{stateMeta?.label || activeTrip.state}</span>
                       <span className={`badge ${isSim ? "warn" : "live"}`}>
                         {isSim ? "Demo — not live" : "Live RailRadar"}
                       </span>
@@ -1090,7 +1297,7 @@ export default function App() {
                       </span>
                       <span style={{ fontSize: "0.78rem", opacity: 0.94 }}>
                         {isDisrupted
-                          ? formatDisruptionReason(trip.disruptionReason)
+                          ? formatDisruptionReason(activeTrip.disruptionReason)
                           : rawScore !== null && rawScore !== undefined
                             ? `uncalibrated risk score (not a calibrated probability)${scoreRange ? ` · range ${scoreRange}` : ""}`
                             : "risk score unavailable"}
@@ -1099,17 +1306,17 @@ export default function App() {
                     <div style={{ fontSize: "0.82rem", opacity: 0.95 }}>
                       {stateMeta?.summary || "Monitoring your connection automatically."}
                     </div>
-                    {trip.conditionalOnLeg2Schedule && !isDisrupted && (
+                    {trip.conditionalOnLeg2Schedule && !isDisrupted && safeTransferIdx === 0 && (
                       <div style={{ fontSize: "0.76rem", opacity: 0.92, marginTop: 4 }}>
                         Note: Connecting train status is unavailable — assumes scheduled departure.
                       </div>
                     )}
                     <div style={{ fontSize: "0.78rem", opacity: 0.9, marginTop: 6 }}>
                       <strong>
-                        {trip.leg1?.boardingStn ? `${trip.leg1.boardingStn} → ` : ""}
-                        {trip.transferStn} → {trip.destStn}
+                        {activeTrip.leg1?.boardingStn ? `${activeTrip.leg1.boardingStn} → ` : ""}
+                        {activeTrip.transferStn} → {activeTrip.destStn}
                       </strong>{" "}
-                      · Gap {Math.round(Number(trip.gapMin || 0))}m · Transfer ~{Math.round(Number(trip.mctMin || 0))}m
+                      · Gap {Math.round(Number(activeTrip.gapMin || 0))}m · Transfer ~{Math.round(Number(activeTrip.mctMin || 0))}m
                     </div>
                     <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
                       <button
@@ -1134,31 +1341,39 @@ export default function App() {
               <h3>
                 <span>
                   <Train size={15} color="#0B57D0" style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                  Train 1 · {trip.leg1?.train}
+                  Train {safeTransferIdx + 1} · {activeTrip.leg1?.train}
                 </span>
                 <span className="badge">{trip.effectiveFog || trip.fog} fog</span>
               </h3>
               <div className="muted" style={{ fontSize: "0.8rem" }}>
-                {trip.leg1?.trainName || trip.leg1LiveMeta?.train_name || "Feeder Train"} ·{" "}
-                {trip.leg1?.boardingStn ? `${trip.leg1.boardingStn} → ` : ""}
-                {trip.transferStn}
+                {activeTrip.leg1?.trainName || activeTrip.leg1LiveMeta?.train_name || "Feeder Train"} ·{" "}
+                {activeTrip.leg1?.boardingStn ? `${activeTrip.leg1.boardingStn} → ` : ""}
+                {activeTrip.transferStn}
               </div>
-              {trip.leg1LiveMeta?.current_station_name && (
+              {pfChangeLeg1 && (
+                <div className="platform-change-banner" role="status" aria-live="polite">
+                  <AlertTriangle size={13} aria-hidden="true" />
+                  <span>
+                    <strong>Platform changed:</strong> PF {pfChangeLeg1.from} → PF {pfChangeLeg1.to} ({formatPlatformChangeKind(pfChangeLeg1.kind)})
+                  </span>
+                </div>
+              )}
+              {activeTrip.leg1LiveMeta?.current_station_name && (
                 <div className="muted" style={{ marginTop: 4, color: "#0B57D0", fontWeight: 600, fontSize: "0.8rem" }}>
-                  <MapPin size={12} style={{ verticalAlign: "-2px" }} /> Near {trip.leg1LiveMeta.current_station_name}
-                  {trip.leg1LiveMeta.platform ? ` · PF ${trip.leg1LiveMeta.platform}` : ""}
+                  <MapPin size={12} style={{ verticalAlign: "-2px" }} /> Near {activeTrip.leg1LiveMeta.current_station_name}
+                  {activeTrip.leg1LiveMeta.platform ? ` · PF ${activeTrip.leg1LiveMeta.platform}` : ""}
                 </div>
               )}
               <div className="kv-list" style={{ marginTop: 8 }}>
                 <div className="kv">
-                  <div className="k">Arr {trip.transferStn}</div>
-                  <div className="v">{hhmm(trip.leg1?.schedArr)}</div>
+                  <div className="k">Arr {activeTrip.transferStn}</div>
+                  <div className="v">{hhmm(activeTrip.leg1?.schedArr)}</div>
                 </div>
                 <div className="kv">
                   <div className="k">Pred. Delay</div>
                   <div className="v">
-                    {trip.mu != null
-                      ? `${Number(trip.mu) >= 0 ? "+" : ""}${Math.round(Number(trip.mu))}m (${trip.sigma != null ? `±${Math.round(Number(trip.sigma))}m` : "±N/A"})`
+                    {activeTrip.mu != null
+                      ? `${Number(activeTrip.mu) >= 0 ? "+" : ""}${Math.round(Number(activeTrip.mu))}m (${activeTrip.sigma != null ? `±${Math.round(Number(activeTrip.sigma))}m` : "±N/A"})`
                       : "Unavailable"}
                   </div>
                 </div>
@@ -1191,29 +1406,37 @@ export default function App() {
               <h3>
                 <span>
                   <Train size={15} color="#D97706" style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                  Train 2 · {trip.leg2?.train}
+                  Train {safeTransferIdx + 2} · {activeTrip.leg2?.train}
                 </span>
                 <span className="badge">{trip.effectiveFogLeg2 || trip.effectiveFog || trip.fog} fog</span>
               </h3>
               <div className="muted" style={{ fontSize: "0.8rem" }}>
-                {trip.leg2?.trainName || trip.leg2LiveMeta?.train_name || "Connecting Train"} · {trip.transferStn} →{" "}
-                {trip.destStn}
+                {activeTrip.leg2?.trainName || activeTrip.leg2LiveMeta?.train_name || "Connecting Train"} · {activeTrip.transferStn} →{" "}
+                {activeTrip.destStn}
               </div>
-              {trip.leg2LiveMeta?.current_station_name && (
+              {pfChangeLeg2 && (
+                <div className="platform-change-banner" role="status" aria-live="polite">
+                  <AlertTriangle size={13} aria-hidden="true" />
+                  <span>
+                    <strong>Platform changed:</strong> PF {pfChangeLeg2.from} → PF {pfChangeLeg2.to} ({formatPlatformChangeKind(pfChangeLeg2.kind)})
+                  </span>
+                </div>
+              )}
+              {activeTrip.leg2LiveMeta?.current_station_name && (
                 <div className="muted" style={{ marginTop: 4, color: "#B45309", fontWeight: 600, fontSize: "0.8rem" }}>
-                  <MapPin size={12} style={{ verticalAlign: "-2px" }} /> Near {trip.leg2LiveMeta.current_station_name}
-                  {trip.leg2LiveMeta.platform ? ` · PF ${trip.leg2LiveMeta.platform}` : ""}
+                  <MapPin size={12} style={{ verticalAlign: "-2px" }} /> Near {activeTrip.leg2LiveMeta.current_station_name}
+                  {activeTrip.leg2LiveMeta.platform ? ` · PF ${activeTrip.leg2LiveMeta.platform}` : ""}
                 </div>
               )}
               <div className="kv-list" style={{ marginTop: 8 }}>
                 <div className="kv">
-                  <div className="k">Dep {trip.transferStn}</div>
-                  <div className="v">{hhmm(trip.leg2?.schedDep)}</div>
+                  <div className="k">Dep {activeTrip.transferStn}</div>
+                  <div className="v">{hhmm(activeTrip.leg2?.schedDep)}</div>
                 </div>
                 <div className="kv">
-                  <div className="k">Train 2 Delay</div>
+                  <div className="k">Train {safeTransferIdx + 2} Delay</div>
                   <div className="v" style={{ fontSize: "0.82rem" }}>
-                    {formatConnectingDelay(trip).text}
+                    {formatConnectingDelay(activeTrip).text}
                   </div>
                 </div>
                 <div className="kv">
@@ -1243,11 +1466,11 @@ export default function App() {
             {/* BACKUP TRAINS */}
             <div className="compact-card">
               <h3>
-                <span>Backup Trains ({trip.transferStn} → {trip.destStn})</span>
+                <span>Backup Trains ({activeTrip.transferStn} → {activeTrip.destStn})</span>
               </h3>
-              {data?.recommendations?.warnings?.length > 0 && (
+              {activeRec?.warnings?.length > 0 && (
                 <div className="muted" style={{ fontSize: "0.72rem", marginBottom: 6 }}>
-                  {data.recommendations.warnings.map((w, i) => (
+                  {activeRec.warnings.map((w, i) => (
                     <div key={i}>• {w}</div>
                   ))}
                 </div>
@@ -1283,8 +1506,76 @@ export default function App() {
                 })
               ) : (
                 <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
-                  {data?.recommendations?.explanation || "No backup trains found."}
+                  {activeRec?.explanation || "No backup trains found."}
                 </p>
+              )}
+            </div>
+
+            {/* NEARBY HOTEL LOCATIONS (OpenStreetMap Overpass — on demand) */}
+            <div className="compact-card">
+              <h3>
+                <span>
+                  <MapPin size={14} color="#0B57D0" aria-hidden="true" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  Nearby Hotels ({activeTrip.transferStn})
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  disabled={hotelsLoading}
+                  onClick={() => handleLoadHotels(activeTrip.transferStn)}
+                >
+                  {hotelsLoading ? "Searching..." : "Find Nearby Hotels"}
+                </button>
+              </h3>
+              {hotelsError && (
+                <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.78rem", color: "#b91c1c" }}>
+                  {hotelsError}
+                </p>
+              )}
+              {hotelsData && (
+                <div style={{ marginTop: 6 }}>
+                  <div className="hotel-disclaimer" role="note">
+                    {hotelsData.disclaimer || "Locations only. Live room availability, prices and booking status are not verified."}
+                  </div>
+                  {hotelsData.status === "OK" && hotelsData.hotels?.length > 0 ? (
+                    hotelsData.hotels.map((h) => {
+                      const safeUrl = getSafeHttpUrl(h.website);
+                      return (
+                        <div key={h.id} className="hotel-item">
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontWeight: 700, fontSize: "0.8rem", color: "#0B1F3A" }}>{h.name}</div>
+                            <div className="muted" style={{ fontSize: "0.72rem" }}>
+                              {String(h.category || "lodging").replace("_", " ")}
+                              {h.address ? ` · ${h.address}` : ""}
+                            </div>
+                            {safeUrl && (
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                style={{ fontSize: "0.72rem", color: "#0B57D0" }}
+                              >
+                                Website
+                              </a>
+                            )}
+                          </div>
+                          <span className="badge">{h.distanceM} m</span>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.78rem" }}>
+                      {hotelsData.status === "COORDINATES_UNAVAILABLE"
+                        ? "Station coordinates are unavailable for this station."
+                        : hotelsData.status === "UNAVAILABLE"
+                          ? "OpenStreetMap Overpass lookup is temporarily unavailable."
+                          : "No nearby lodging locations were found within the search radius."}
+                    </p>
+                  )}
+                  <div className="muted" style={{ fontSize: "0.68rem", marginTop: 6 }}>
+                    {hotelsData.attribution || "© OpenStreetMap contributors"}
+                  </div>
+                </div>
               )}
             </div>
 
@@ -1383,7 +1674,7 @@ export default function App() {
           {/* RIGHT 70% FULL-HEIGHT INTERACTIVE LIVE RAILWAY MAP */}
           <section className="right-map-panel" aria-label="Live Railway Route Map">
             <JourneyMap
-              trip={trip}
+              trip={activeTrip}
               stations={stations}
               options={options}
               isSim={isSim}

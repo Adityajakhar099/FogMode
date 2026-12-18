@@ -431,7 +431,7 @@ def test_create_trip_and_get_trip_enforce_railradar_guards(wired_app, monkeypatc
     sched_mock = MagicMock(return_value={"number": "12424", "halts": []})
     between_mock = MagicMock(return_value=[])
     monkeypatch.setattr(rr, "fetch_train_schedule", sched_mock)
-    monkeypatch.setattr(rr, "fetch_trains_between", between_mock)
+    monkeypatch.setattr(rr, "recommend_trains_between", between_mock)
 
     # 1. Invalid train number rejected with 400 BEFORE calling RailRadar
     bad = api.handler(

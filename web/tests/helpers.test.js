@@ -13,10 +13,13 @@ import {
   formatFogParamSource,
   formatMarginBadge,
   formatOptionVerification,
+  formatPlatformChangeKind,
   formatRhoSource,
   formatRouteBasis,
   formatTrainDataStatus,
   formatUncertaintyReason,
+  getSafeHttpUrl,
+  getTransferPlatformChanges,
   isDemoOption,
   isSimulatedTrip,
   validateJourneyForm
@@ -29,6 +32,52 @@ describe("escapeHtml", () => {
     assert.equal(escapeHtml(null), "");
     assert.equal(escapeHtml(undefined), "");
     assert.equal(escapeHtml("CNB"), "CNB");
+  });
+});
+
+describe("Phase 6C helpers (formatPlatformChangeKind & getSafeHttpUrl)", () => {
+  it("formats platform change provenance clearly and restricts URLs to http/https", () => {
+    assert.equal(formatPlatformChangeKind("observed"), "Live observation");
+    assert.match(formatPlatformChangeKind("estimated"), /Estimated/i);
+    assert.equal(formatPlatformChangeKind("simulated"), "Simulated");
+    assert.equal(formatPlatformChangeKind(null), "Unverified");
+
+    assert.equal(getSafeHttpUrl("https://example.com/hotel"), "https://example.com/hotel");
+    assert.equal(getSafeHttpUrl("http://example.com"), "http://example.com/");
+    assert.equal(getSafeHttpUrl("javascript:alert(1)"), null);
+    assert.equal(getSafeHttpUrl("data:text/html,<script>"), null);
+    assert.equal(getSafeHttpUrl("not a url"), null);
+    assert.equal(getSafeHttpUrl(null), null);
+  });
+
+  it("maps 3-leg arrival and departure platform changes without leaking prior station departures", () => {
+    const changes = [
+      { leg: "leg1", station: "CNB", from: "1", to: "4", kind: "observed" },
+      { leg: "leg2", station: "CNB", from: "2", to: "3", kind: "observed" },
+      { leg: "leg2_arr_t1", station: "PRYJ", from: "5", to: "6", kind: "estimated" },
+      { leg: "leg3", station: "PRYJ", from: "8", to: "9", kind: "observed" },
+      { leg: "leg2_arr_t1", station: "PRYJ", from: "6", to: "7", kind: "observed" }
+    ];
+
+    // Transfer 0 (CNB): leg1 arriving, leg2 departing
+    const t0 = getTransferPlatformChanges(changes, 0);
+    assert.equal(t0.arriving?.leg, "leg1");
+    assert.equal(t0.arriving?.to, "4");
+    assert.equal(t0.departing?.leg, "leg2");
+    assert.equal(t0.departing?.to, "3");
+
+    // Transfer 1 (PRYJ): latest leg2_arr_t1 arriving (NOT CNB's leg2!), leg3 departing
+    const t1 = getTransferPlatformChanges(changes, 1);
+    assert.equal(t1.arriving?.leg, "leg2_arr_t1");
+    assert.equal(t1.arriving?.station, "PRYJ");
+    assert.equal(t1.arriving?.to, "7");
+    assert.equal(t1.departing?.leg, "leg3");
+    assert.equal(t1.departing?.to, "9");
+
+    // When only CNB leg2 departure changed, Transfer 1 arriving stays null (no leakage!)
+    const onlyCnb = getTransferPlatformChanges([{ leg: "leg2", station: "CNB", from: "2", to: "3" }], 1);
+    assert.equal(onlyCnb.arriving, null);
+    assert.equal(onlyCnb.departing, null);
   });
 });
 

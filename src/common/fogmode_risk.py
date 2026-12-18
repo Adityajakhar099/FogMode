@@ -1435,6 +1435,33 @@ def assess_connection(
     )
 
 
+_PLATFORM_PLACEHOLDERS = {"", "-", "--", "N/A", "NA", "TBD", "TBA", "UNKNOWN", "NONE", "NULL", "0"}
+
+
+def normalize_platform(val: Any) -> Optional[str]:
+    """Normalize a platform identifier (e.g. 'PF-04' -> '4', 'Platform #4A' -> '4A').
+
+    Returns None for missing values, booleans, placeholders ('-', 'TBD', '0', 'N/A'),
+    or malformed/overlong identifiers.
+    """
+    if val is None or isinstance(val, bool):
+        return None
+    import re as _re
+
+    s = str(val).strip().upper()
+    if not s:
+        return None
+    s = _re.sub(r"^(?:PLATFORM|PLAT|PF)[\s.:#-]*", "", s)
+    s = s.lstrip("#").strip()
+    if s.startswith("0") and len(s) > 1 and s[1].isdigit():
+        s = s.lstrip("0") or "0"
+    if s in _PLATFORM_PLACEHOLDERS:
+        return None
+    if not _re.fullmatch(r"[A-Z0-9][A-Z0-9/-]{0,9}", s):
+        return None
+    return s
+
+
 def should_alert(
     alerted_state: str,
     new_state: str,
@@ -1453,6 +1480,7 @@ def should_alert(
     disruption_reason: Optional[str] = None,
     last_disruption_reason: Optional[str] = None,
     conditional_on_leg2_schedule: bool = False,
+    platform_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[bool, str]:
     """Decide whether to notify the passenger now.
 
@@ -1522,6 +1550,12 @@ def should_alert(
     ):
         if since_last >= 60.0:
             return True, "feed silent - running blind"
+
+    # R8: platform-change alert (fires within 4 h of arrival; does not overwrite alertedState).
+    # Evaluated before R5 early-return so genuine platform changes 3–4 h out are not dropped.
+    if platform_changes and eta_left_min <= 240.0:
+        parts = [f"{pc.get('train', '?')} PF {pc.get('from', '?')}->{pc.get('to', '?')}" for pc in platform_changes]
+        return True, f"platform changed: {', '.join(parts)}"
 
     if too_early_speculative:
         return False, "too early to alert"
