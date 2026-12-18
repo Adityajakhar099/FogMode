@@ -11,12 +11,12 @@ deletions when a user does not explicitly call `DELETE /trips/{id}`).
 """
 from __future__ import annotations
 
-import json
 import os
 from typing import Any, Dict, List
 
 import boto3
 
+from common.observability import emit_metrics, extract_request_id, log_event
 from common.sns_filters import remove_trip_from_email_subscription
 
 RATE_LIMIT_PREFIX = "RATELIMIT#"
@@ -33,6 +33,7 @@ def _attr_str(image: Dict[str, Any], key: str) -> str:
 
 
 def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    req_id = extract_request_id(event, context)
     failures: List[Dict[str, str]] = []
     for record in event.get("Records") or []:
         if not isinstance(record, dict) or record.get("eventName") != "REMOVE":
@@ -53,8 +54,18 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             continue
 
         status = remove_trip_from_email_subscription(sns, TOPIC, email, trip_id)
-        print(json.dumps({"msg": "sns_cleanup", "tripId": trip_id, "status": status}))
-        if status == "error":
+        is_err = status == "error"
+        log_event(
+            severity="ERROR" if is_err else "INFO",
+            service="fogmode-cleanup",
+            operation="sns_cleanup",
+            request_id=req_id,
+            outcome="failure" if is_err else "success",
+            error_category="sns_error" if is_err else None,
+            fields={"msg": "sns_cleanup", "tripId": trip_id, "status": status},
+        )
+        if is_err:
+            emit_metrics({"SnsCleanupFailure": 1}, dimensions={"Service": "fogmode-cleanup"})
             if seq:
                 failures.append({"itemIdentifier": seq})
             else:

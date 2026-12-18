@@ -159,6 +159,21 @@ export default function App() {
         setTripId(null);
         setData(null);
         setSavedTrips([]);
+        setEmail("");
+        setDemoForm((prev) => ({ ...prev, email: "" }));
+        setTrain1Data(null);
+        setTrain2Data(null);
+        setBoardingStn("");
+        setInterchangeStn("");
+        setDestStn("");
+        setExtraLegs([]);
+        setExplanation(null);
+        setSubStatus(null);
+        setOfflineMode(false);
+        setHotelsData(null);
+        setHotelsError("");
+        setSelectedTransferIdx(0);
+        setAuthNotice("");
         localStorage.removeItem(CACHE_KEY);
         setError("Your session has expired or is unauthorized. Please sign in again.");
       }
@@ -456,6 +471,11 @@ export default function App() {
     setData(null);
     setExplanation(null);
     setSubStatus(null);
+    setOfflineMode(false);
+    setHotelsData(null);
+    setHotelsError("");
+    setSelectedTransferIdx(0);
+    setError("");
   };
 
   const handleExplain = async (qText) => {
@@ -522,12 +542,22 @@ export default function App() {
     setTripId(null);
     setData(null);
     setSavedTrips([]);
+    setEmail("");
+    setDemoForm((prev) => ({ ...prev, email: "" }));
+    setTrain1Data(null);
+    setTrain2Data(null);
+    setBoardingStn("");
+    setInterchangeStn("");
+    setDestStn("");
+    setExtraLegs([]);
     setExplanation(null);
     setSubStatus(null);
     setOfflineMode(false);
     setHotelsData(null);
     setHotelsError("");
     setSelectedTransferIdx(0);
+    setAuthNotice("");
+    setError("");
     localStorage.removeItem(CACHE_KEY);
   };
 
@@ -584,8 +614,12 @@ export default function App() {
           sigmaConn: activeTransfer.sigmaConn,
           disrupted: Boolean(activeTransfer.disrupted),
           disruptionReason: activeTransfer.disruptionReason,
+          leg1Status: activeTransfer.leg1Status ?? trip.leg1Status,
+          leg2Status: activeTransfer.leg2Status ?? trip.leg2Status,
           leg1DataStatus: activeTransfer.leg1DataStatus,
           leg2DataStatus: activeTransfer.leg2DataStatus,
+          conditionalOnLeg2Schedule: activeTransfer.conditionalOnLeg2Schedule ?? trip.conditionalOnLeg2Schedule,
+          staleMin: activeTransfer.staleMin ?? trip.staleMin,
           leg1LiveMeta: trip.legLiveMeta?.[`leg${safeTransferIdx + 1}`] || (safeTransferIdx === 1 ? trip.leg2LiveMeta : null),
           leg2LiveMeta: trip.legLiveMeta?.[`leg${safeTransferIdx + 2}`] || null
         }
@@ -627,6 +661,8 @@ export default function App() {
             <div className="mode-switch" role="tablist" aria-label="Tracking Mode">
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === "live"}
                 className={`mode-btn ${mode === "live" ? "active" : ""}`}
                 onClick={() => {
                   setMode("live");
@@ -637,6 +673,8 @@ export default function App() {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === "demo"}
                 className={`mode-btn ${mode === "demo" ? "active" : ""}`}
                 onClick={() => {
                   setMode("demo");
@@ -1029,6 +1067,7 @@ export default function App() {
                     </div>
                     <div className="grid-2" style={{ gap: 8 }}>
                       <input
+                        aria-label={`Connecting train ${idx + 3} number`}
                         placeholder="Train # (e.g. 12302)"
                         value={ex.train}
                         onChange={(e) =>
@@ -1036,6 +1075,7 @@ export default function App() {
                         }
                       />
                       <input
+                        aria-label={`Transfer ${idx + 2} station`}
                         placeholder="Transfer stn (e.g. PRYJ)"
                         value={ex.transferStn}
                         onChange={(e) =>
@@ -1045,6 +1085,7 @@ export default function App() {
                         }
                       />
                       <input
+                        aria-label={`Leg ${idx + 3} destination`}
                         placeholder="Destination (e.g. PNBE)"
                         value={ex.destStn}
                         onChange={(e) =>
@@ -1108,6 +1149,8 @@ export default function App() {
                     <button
                       key={opt.id}
                       type="button"
+                      role="radio"
+                      aria-checked={pace === opt.id}
                       className={`pace-btn ${pace === opt.id ? "selected" : ""}`}
                       onClick={() => setPace(opt.id)}
                     >
@@ -1284,7 +1327,7 @@ export default function App() {
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                       <span className="risk-state">{stateMeta?.label || activeTrip.state}</span>
                       <span className={`badge ${isSim ? "warn" : "live"}`}>
-                        {isSim ? "Demo — not live" : "Live RailRadar"}
+                        {isSim ? "Demo — not live" : trip.provider === "http" ? "Live Feed" : "Live RailRadar"}
                       </span>
                     </div>
                     <div style={{ display: "flex", alignItems: "baseline", gap: 10, margin: "4px 0", flexWrap: "wrap" }}>
@@ -1306,7 +1349,7 @@ export default function App() {
                     <div style={{ fontSize: "0.82rem", opacity: 0.95 }}>
                       {stateMeta?.summary || "Monitoring your connection automatically."}
                     </div>
-                    {trip.conditionalOnLeg2Schedule && !isDisrupted && safeTransferIdx === 0 && (
+                    {activeTrip.conditionalOnLeg2Schedule && !isDisrupted && (
                       <div style={{ fontSize: "0.76rem", opacity: 0.92, marginTop: 4 }}>
                         Note: Connecting train status is unavailable — assumes scheduled departure.
                       </div>
@@ -1337,7 +1380,19 @@ export default function App() {
             })()}
 
             {/* TRAIN 1 CARD (click to focus map on live Train 1) */}
-            <div className="compact-card clickable-card" onClick={() => focusMap("t1")} title="Click to locate Train 1 on map">
+            <div
+              className="compact-card clickable-card"
+              role="button"
+              tabIndex={0}
+              onClick={() => focusMap("t1")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  focusMap("t1");
+                }
+              }}
+              title={`Click to locate Train ${safeTransferIdx + 1} on map`}
+            >
               <h3>
                 <span>
                   <Train size={15} color="#0B57D0" style={{ verticalAlign: "-2px", marginRight: 5 }} />
@@ -1385,12 +1440,12 @@ export default function App() {
                 </div>
                 <div className="kv">
                   <div className="k">Freshness</div>
-                  <div className="v">{trip.staleMin != null ? fmtMinutes(trip.staleMin, "min old") : "Unavailable"}</div>
+                  <div className="v">{activeTrip.staleMin != null ? fmtMinutes(activeTrip.staleMin, "min old") : "Unavailable"}</div>
                 </div>
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
                 {(() => {
-                  const st1 = formatTrainDataStatus(trip.leg1Status, trip.leg1DataStatus);
+                  const st1 = formatTrainDataStatus(activeTrip.leg1Status, activeTrip.leg1DataStatus);
                   return <span className={`badge ${st1.tone}`}>{st1.label}</span>;
                 })()}
                 {trip.useLiveWeather && trip.weatherIsPartial && trip.weatherCoverageWarning && (
@@ -1402,7 +1457,19 @@ export default function App() {
             </div>
 
             {/* TRAIN 2 CARD (click to focus map on live Train 2) */}
-            <div className="compact-card clickable-card" onClick={() => focusMap("t2")} title="Click to locate Train 2 on map">
+            <div
+              className="compact-card clickable-card"
+              role="button"
+              tabIndex={0}
+              onClick={() => focusMap("t2")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  focusMap("t2");
+                }
+              }}
+              title={`Click to locate Train ${safeTransferIdx + 2} on map`}
+            >
               <h3>
                 <span>
                   <Train size={15} color="#D97706" style={{ verticalAlign: "-2px", marginRight: 5 }} />
@@ -1447,12 +1514,12 @@ export default function App() {
                 </div>
                 <div className="kv">
                   <div className="k">Dest Arrival</div>
-                  <div className="v">{trip.leg2?.destArr || "See schedule"}</div>
+                  <div className="v">{activeTrip.leg2?.destArr || "See schedule"}</div>
                 </div>
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
                 {(() => {
-                  const st2 = formatTrainDataStatus(trip.leg2Status, trip.leg2DataStatus);
+                  const st2 = formatTrainDataStatus(activeTrip.leg2Status, activeTrip.leg2DataStatus);
                   return <span className={`badge ${st2.tone}`}>{st2.label}</span>;
                 })()}
                 {trip.useLiveWeather && trip.weatherLeg2CoverageWarning && (
@@ -1528,7 +1595,7 @@ export default function App() {
                 </button>
               </h3>
               {hotelsError && (
-                <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.78rem", color: "#b91c1c" }}>
+                <p className="muted" role="alert" style={{ margin: "4px 0 0", fontSize: "0.78rem", color: "#b91c1c" }}>
                   {hotelsError}
                 </p>
               )}
@@ -1623,6 +1690,7 @@ export default function App() {
               </div>
               <div style={{ display: "flex", gap: 6 }}>
                 <input
+                  aria-label="Ask Fog Mode a question"
                   style={{ flex: 1, padding: "7px 9px", fontSize: "0.82rem" }}
                   placeholder="Ask about fog, delay, or backups..."
                   value={question}

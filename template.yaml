@@ -18,6 +18,42 @@ Parameters:
     MinValue: 1
     MaxValue: 1440
     Description: Minimum interval (minutes) between identical scheduled prediction snapshots
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+    Description: CloudWatch Logs retention period (days) for Lambda log groups
+  LambdaErrorThreshold:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: Lambda error count per 5-minute period that triggers an alarm
+  LambdaDurationWarningMs:
+    Type: Number
+    Default: 12000
+    MinValue: 1000
+    MaxValue: 20000
+    Description: Lambda p95/max duration threshold (ms) relative to 20s timeout
+  Api5xxThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: API Gateway HTTP API 5xx error count per 5-minute period
+  ApiLatencyMsThreshold:
+    Type: Number
+    Default: 5000
+    MinValue: 500
+    Description: API Gateway HTTP API p95 latency threshold (ms)
+  ProviderFailureThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Repeated external provider failures per 5-minute period (2 consecutive periods)
+  EvaluationFailureThreshold:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    Description: Critical evaluation failure count per 5-minute period
 
 Globals:
   Function:
@@ -239,7 +275,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${EvaluatorFunction}'
-      RetentionInDays: 7
+      RetentionInDays: !Ref LogRetentionDays
 
   EvaluatorErrorAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -253,7 +289,7 @@ Resources:
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1
-      Threshold: 1
+      Threshold: !Ref LambdaErrorThreshold
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions:
@@ -354,7 +390,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${TripApiFunction}'
-      RetentionInDays: 7
+      RetentionInDays: !Ref LogRetentionDays
 
   SnsCleanupFunction:
     Type: AWS::Serverless::Function
@@ -388,25 +424,359 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${SnsCleanupFunction}'
-      RetentionInDays: 7
+      RetentionInDays: !Ref LogRetentionDays
+
+  TripApiErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode TripApi Lambda experienced errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TripApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref LambdaErrorThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  SnsCleanupErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode SNS Cleanup Lambda experienced errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SnsCleanupFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref LambdaErrorThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  EvaluatorThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode Evaluator Lambda throttled
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EvaluatorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  TripApiThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode TripApi Lambda throttled
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TripApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  EvaluatorDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode Evaluator Lambda duration approaching 20s timeout
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EvaluatorFunction
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref LambdaDurationWarningMs
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  TripApiDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode TripApi Lambda duration approaching 20s timeout
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TripApiFunction
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref LambdaDurationWarningMs
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  HttpApi5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode HTTP API returned elevated 5xx responses
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref Api5xxThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  HttpApiLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode HTTP API p95 latency exceeded threshold
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref ApiLatencyMsThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  TripsTableThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode TripsTable experienced DynamoDB read or write throttling
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: total_throttles
+          Expression: FILL(read_throt, 0) + FILL(write_throt, 0)
+          Label: TripsTable Read + Write Throttle Events
+          ReturnData: true
+        - Id: read_throt
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value: !Ref TripsTable
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: write_throt
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value: !Ref TripsTable
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  SnapshotsTableThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode SnapshotsTable experienced DynamoDB read or write throttling
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: total_throttles
+          Expression: FILL(read_throt, 0) + FILL(write_throt, 0)
+          Label: SnapshotsTable Read + Write Throttle Events
+          ReturnData: true
+        - Id: read_throt
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value: !Ref SnapshotsTable
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: write_throt
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value: !Ref SnapshotsTable
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  SchedulerExecutionFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: EventBridge Scheduler target errors or dropped invocations in default group
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: total_failures
+          Expression: FILL(target_err, 0) + FILL(dropped, 0)
+          Label: Scheduler Target Errors + Dropped Invocations
+          ReturnData: true
+        - Id: target_err
+          MetricStat:
+            Metric:
+              Namespace: AWS/Scheduler
+              MetricName: TargetErrorCount
+              Dimensions:
+                - Name: ScheduleGroup
+                  Value: default
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: dropped
+          MetricStat:
+            Metric:
+              Namespace: AWS/Scheduler
+              MetricName: InvocationDroppedCount
+              Dimensions:
+                - Name: ScheduleGroup
+                  Value: default
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  SnsDeliveryFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fog Mode AlertTopic SNS notification delivery failures
+      Namespace: AWS/SNS
+      MetricName: NumberOfNotificationsFailed
+      Dimensions:
+        - Name: TopicName
+          Value: !GetAtt AlertTopic.TopicName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  RailRadarFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Repeated RailRadar live API failures (2 consecutive 5-minute periods)
+      Namespace: FogMode/Application
+      MetricName: ProviderRequestFailure
+      Dimensions:
+        - Name: Provider
+          Value: railradar
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: !Ref ProviderFailureThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  OpenMeteoFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Repeated Open-Meteo weather API failures (2 consecutive 5-minute periods)
+      Namespace: FogMode/Application
+      MetricName: ProviderRequestFailure
+      Dimensions:
+        - Name: Provider
+          Value: open-meteo
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: !Ref ProviderFailureThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
+
+  CriticalEvaluationFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Critical Fog Mode evaluation/prediction failures
+      Namespace: FogMode/Application
+      MetricName: EvaluationFailure
+      Dimensions:
+        - Name: Service
+          Value: fogmode-evaluator
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref EvaluationFailureThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlarmTopic
 
   FogModeDashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
-      DashboardName: FogMode-Dashboard
+      DashboardName: !Sub '${AWS::StackName}-Dashboard'
       DashboardBody: !Sub |
         {
           "widgets": [
             {
               "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
               "properties": {
-                "title": "Lambda Invocations & Errors (Evaluator + TripApi)",
+                "title": "Lambda Invocations & Errors",
                 "region": "${AWS::Region}",
                 "stat": "Sum", "period": 300,
                 "metrics": [
                   ["AWS/Lambda", "Invocations", "FunctionName", "${EvaluatorFunction}"],
                   [".", "Errors", ".", "."],
                   [".", "Invocations", ".", "${TripApiFunction}"],
+                  [".", "Errors", ".", "."],
+                  [".", "Invocations", ".", "${SnsCleanupFunction}"],
                   [".", "Errors", ".", "."]
                 ]
               }
@@ -414,25 +784,158 @@ Resources:
             {
               "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
               "properties": {
-                "title": "Evaluator Duration (ms) & SNS Alerts Published",
+                "title": "Lambda Duration (Avg / p95 ms) & Throttles",
                 "region": "${AWS::Region}",
                 "period": 300,
                 "metrics": [
                   ["AWS/Lambda", "Duration", "FunctionName", "${EvaluatorFunction}", { "stat": "Average" }],
-                  ["AWS/SNS", "NumberOfMessagesPublished", "TopicName", "${AlertTopic.TopicName}", { "stat": "Sum", "yAxis": "right" }]
+                  ["...", { "stat": "p95" }],
+                  [".", "Duration", ".", "${TripApiFunction}", { "stat": "Average" }],
+                  ["...", { "stat": "p95" }],
+                  [".", "Throttles", ".", "${EvaluatorFunction}", { "stat": "Sum", "yAxis": "right" }],
+                  [".", "Throttles", ".", "${TripApiFunction}", { "stat": "Sum", "yAxis": "right" }],
+                  [".", "Throttles", ".", "${SnsCleanupFunction}", { "stat": "Sum", "yAxis": "right" }]
                 ]
               }
             },
             {
-              "type": "metric", "x": 0, "y": 6, "width": 24, "height": 6,
+              "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
               "properties": {
-                "title": "DynamoDB Activity (FogTrips & FogSnapshots)",
+                "title": "API Gateway Traffic, 4xx & 5xx",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/ApiGateway", "Count", "ApiId", "${HttpApi}"],
+                  [".", "4xx", ".", "."],
+                  [".", "5xx", ".", "."]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "API Gateway Latency (ms)",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "metrics": [
+                  ["AWS/ApiGateway", "Latency", "ApiId", "${HttpApi}", { "stat": "Average" }],
+                  ["...", { "stat": "p50" }],
+                  ["...", { "stat": "p95" }],
+                  ["...", { "stat": "p99" }]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB Consumed Capacity (RCU / WCU)",
                 "region": "${AWS::Region}",
                 "stat": "Sum", "period": 300,
                 "metrics": [
                   ["AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${TripsTable}"],
                   [".", "ConsumedWriteCapacityUnits", ".", "."],
-                  [".", "ConsumedWriteCapacityUnits", ".", "${SnapshotsTable}"]
+                  [".", "ConsumedWriteCapacityUnits", ".", "${SnapshotsTable}"],
+                  [".", "ConsumedReadCapacityUnits", ".", "${TimetableTable}"]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB Throttling & Operation Errors",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${TripsTable}"],
+                  [".", "WriteThrottleEvents", ".", "."],
+                  [".", "ReadThrottleEvents", ".", "${SnapshotsTable}"],
+                  [".", "WriteThrottleEvents", ".", "."],
+                  [".", "ReadThrottleEvents", ".", "${TimetableTable}"],
+                  [".", "WriteThrottleEvents", ".", "."],
+                  ["FogMode/Application", "DynamoDBOperationFailure", "Table", "TripsTable"],
+                  [".", ".", ".", "SnapshotsTable"],
+                  [".", ".", ".", "TimetableTable"]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 18, "width": 12, "height": 6,
+              "properties": {
+                "title": "EventBridge Scheduler Health (default group)",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/Scheduler", "InvocationAttemptCount", "ScheduleGroup", "default"],
+                  [".", "TargetErrorCount", ".", "."],
+                  [".", "InvocationDroppedCount", ".", "."],
+                  [".", "InvocationThrottleCount", ".", "."]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 18, "width": 12, "height": 6,
+              "properties": {
+                "title": "SNS AlertTopic Delivery Health",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/SNS", "NumberOfMessagesPublished", "TopicName", "${AlertTopic.TopicName}"],
+                  [".", "NumberOfNotificationsDelivered", ".", "."],
+                  [".", "NumberOfNotificationsFailed", ".", "."]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 24, "width": 12, "height": 6,
+              "properties": {
+                "title": "External Provider Health (RailRadar & Open-Meteo)",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["FogMode/Application", "ProviderRequestSuccess", "Provider", "railradar"],
+                  [".", "ProviderRequestFailure", ".", "railradar"],
+                  [".", "ProviderDataUnavailable", ".", "railradar"],
+                  [".", "ProviderRequestSuccess", ".", "open-meteo"],
+                  [".", "ProviderRequestFailure", ".", "open-meteo"]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 24, "width": 12, "height": 6,
+              "properties": {
+                "title": "External Provider Latency (ms)",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "metrics": [
+                  ["FogMode/Application", "ProviderLatency", "Provider", "railradar", { "stat": "Average" }],
+                  ["...", { "stat": "p95" }],
+                  [".", "ProviderLatency", ".", "open-meteo", { "stat": "Average" }],
+                  ["...", { "stat": "p95" }]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 30, "width": 24, "height": 6,
+              "properties": {
+                "title": "Application Custom Metrics (Evaluations, Trips, Notifications & DB)",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["FogMode/Application", "EvaluationSuccess", "Service", "fogmode-evaluator"],
+                  [".", "EvaluationFailure", ".", "fogmode-evaluator"],
+                  [".", "EvaluationNoData", ".", "fogmode-evaluator"],
+                  [".", "TripCreateSuccess", ".", "fogmode-tripapi"],
+                  [".", "TripCreateFailure", ".", "fogmode-tripapi"],
+                  [".", "RecommendationFailure", ".", "fogmode-common"],
+                  [".", "SnsPublishSuccess", ".", "fogmode-evaluator"],
+                  [".", "SnsPublishFailure", ".", "fogmode-evaluator"],
+                  [".", "SnsCleanupFailure", ".", "fogmode-cleanup"],
+                  [".", "SchedulerOperationFailure", ".", "fogmode-evaluator"],
+                  [".", "SchedulerOperationFailure", ".", "fogmode-tripapi"],
+                  [".", "SnapshotWriteFailure", ".", "fogmode-evaluator"],
+                  [".", "DynamoDBThrottle", "Table", "TripsTable"],
+                  [".", "DynamoDBThrottle", "Table", "SnapshotsTable"],
+                  [".", "DynamoDBThrottle", "Table", "TimetableTable"]
                 ]
               }
             }

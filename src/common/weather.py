@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from math import isfinite
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from common.fogmode_risk import classify_visibility_m
+from common.observability import categorize_error, emit_metrics, log_event
 
 STATIONS_PATH = Path(__file__).resolve().parents[1] / "data" / "stations.json"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -90,17 +92,39 @@ def fetch_station_visibility(
 
     url = OPEN_METEO_URL.format(lat=lat, lon=lon)
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "FogMode/1.0"})
+    t0 = time.monotonic()
+
+    def _fail(cat: str, reason: str) -> None:
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        emit_metrics(
+            {"ProviderRequestFailure": 1, "ProviderLatency": dur_ms},
+            dimensions={"Provider": "open-meteo"},
+            units={"ProviderRequestFailure": "Count", "ProviderLatency": "Milliseconds"},
+        )
+        log_event(
+            severity="WARN",
+            service="fogmode-common",
+            operation="open_meteo_fetch",
+            outcome="failure",
+            error_category=cat,
+            duration_ms=dur_ms,
+            fields={"reason": reason},
+        )
+
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_constant)
         if not isinstance(data, dict):
+            _fail("upstream_error", "invalid_payload")
             return None
         hourly = data.get("hourly")
         if not isinstance(hourly, dict):
+            _fail("upstream_error", "missing_hourly")
             return None
         times = hourly.get("time")
         vis_raw = hourly.get("visibility")
         if not isinstance(times, list) or not isinstance(vis_raw, list) or not times or not vis_raw:
+            _fail("upstream_error", "empty_hourly")
             return None
 
         # Deduplicate into distinct hourly buckets; keep conservative minimum visibility per hour.
@@ -126,6 +150,7 @@ def fetch_station_visibility(
                 by_hour[hour_key] = (idx, vis_val)
 
         if not by_hour:
+            _fail("upstream_error", "no_matching_hours")
             return None
 
         min_vis = min(v for _, v in by_hour.values())
@@ -147,6 +172,12 @@ def fetch_station_visibility(
             temp = None
             cur_available = False
 
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        emit_metrics(
+            {"ProviderRequestSuccess": 1, "ProviderLatency": dur_ms},
+            dimensions={"Provider": "open-meteo"},
+            units={"ProviderRequestSuccess": "Count", "ProviderLatency": "Milliseconds"},
+        )
         return {
             "currentVisibilityM": cur_vis,
             "currentObservationAvailable": cur_available,
@@ -162,7 +193,8 @@ def fetch_station_visibility(
             "source": "open-meteo",
             "kind": "forecast",
         }
-    except Exception:
+    except Exception as exc:
+        _fail(categorize_error(exc), type(exc).__name__)
         return None
 
 

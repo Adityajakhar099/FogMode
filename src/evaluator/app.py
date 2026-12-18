@@ -31,6 +31,13 @@ from common.fogmode_risk import (
     should_alert,
 )
 from common.messages import render_alert
+from common.observability import (
+    categorize_error,
+    emit_dynamodb_error,
+    emit_metrics,
+    extract_request_id,
+    log_event,
+)
 from common.prospective import (
     build_prediction_snapshot,
     build_transfer_prediction,
@@ -277,11 +284,22 @@ def _to_reports(raw: List[Dict[str, Any]]) -> List[Report]:
     return out
 
 
-def _stop_schedule(trip_id: str) -> None:
+def _stop_schedule(trip_id: str, request_id: Optional[str] = None) -> None:
     try:
         scheduler.delete_schedule(Name=f"fog-{trip_id}", GroupName="default")
-    except ClientError:
-        pass
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code != "ResourceNotFoundException":
+            emit_metrics({"SchedulerOperationFailure": 1}, dimensions={"Service": "fogmode-evaluator"})
+            log_event(
+                severity="WARN",
+                service="fogmode-evaluator",
+                operation="scheduler_delete",
+                request_id=request_id,
+                outcome="failure",
+                error_category=categorize_error(exc),
+                fields={"tripId": trip_id, "errorCode": code},
+            )
 
 
 def _round_opt(val: float | None, digits: int) -> float | None:
@@ -474,11 +492,36 @@ def _detect_platform_changes(
 
 
 def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    start_mono = time.monotonic()
+    req_id = extract_request_id(event, context)
+    try:
+        return _handle_evaluation(event, context, req_id=req_id, start_mono=start_mono)
+    except Exception as exc:
+        dur_ms = (time.monotonic() - start_mono) * 1000.0
+        emit_metrics({"EvaluationFailure": 1}, dimensions={"Service": "fogmode-evaluator"})
+        log_event(
+            severity="ERROR",
+            service="fogmode-evaluator",
+            operation="evaluate_trip",
+            request_id=req_id,
+            outcome="failure",
+            error_category=categorize_error(exc),
+            duration_ms=dur_ms,
+            fields={"tripId": event.get("tripId") if isinstance(event, dict) else None, "errorType": type(exc).__name__},
+        )
+        raise
+
+
+def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[str], start_mono: float) -> Dict[str, Any]:
     trip_id = event["tripId"]
     trigger = str(event.get("trigger") or "scheduled").strip().lower()
-    t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
+    try:
+        t = TRIPS.get_item(Key={"tripId": trip_id}).get("Item")
+    except ClientError as exc:
+        emit_dynamodb_error("TripsTable", "trip_get", exc, service="fogmode-evaluator", request_id=req_id)
+        raise
     if not t or t.get("status") != "ACTIVE":
-        _stop_schedule(trip_id)
+        _stop_schedule(trip_id, request_id=req_id)
         return {"tripId": trip_id, "stopped": True}
 
     prov = get_provider(t)
@@ -517,6 +560,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         except ClientError as exc:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 return {"tripId": trip_id, "conflict": True}
+            emit_dynamodb_error("TripsTable", "trip_update_invalid_clock", exc, service="fogmode-evaluator", request_id=req_id)
             raise
         return {
             "tripId": trip_id,
@@ -536,6 +580,11 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     leg2_date = _resolve_leg2_date(t)
     rep1 = prov.fetch(t["leg1"]["train"], leg1_date, t["transferStn"], now_min, t, leg="leg1")
     rep2 = prov.fetch(t["leg2"]["train"], leg2_date, t["transferStn"], now_min, t, leg="leg2")
+    prov_name = str(t.get("provider", "sim")).strip().lower()
+    if prov_name != "sim":
+        missing_cnt = (1 if rep1 is None else 0) + (1 if rep2 is None else 0)
+        if missing_cnt:
+            emit_metrics({"ProviderDataUnavailable": missing_cnt}, dimensions={"Provider": prov_name})
 
     transfer_stn_str = str(t["transferStn"])
     dest_stn_str = str(t["destStn"]) if t.get("destStn") else None
@@ -587,6 +636,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         except ClientError as exc:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 return {"tripId": trip_id, "conflict": True}
+            emit_dynamodb_error("TripsTable", "trip_update_nodata", exc, service="fogmode-evaluator", request_id=req_id)
             raise
         nodata_snap_written = False
         if trigger == "creation":
@@ -714,7 +764,18 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 nodata_snap_written = True
             except ClientError as exc:
                 if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
-                    print(json.dumps({"level": "ERROR", "msg": "snapshot_put_failed", "tripId": trip_id, "err": exc.response["Error"]["Code"]}))
+                    emit_metrics({"SnapshotWriteFailure": 1}, dimensions={"Service": "fogmode-evaluator"})
+                    emit_dynamodb_error("SnapshotsTable", "snapshot_put_creation_nodata", exc, service="fogmode-evaluator", request_id=req_id)
+        emit_metrics({"EvaluationNoData": 1}, dimensions={"Service": "fogmode-evaluator"})
+        log_event(
+            severity="INFO",
+            service="fogmode-evaluator",
+            operation="evaluate_trip",
+            request_id=req_id,
+            outcome="no_data",
+            duration_ms=(time.monotonic() - start_mono) * 1000.0,
+            fields={"tripId": trip_id, "state": safe_state, "snapshotWritten": nodata_snap_written},
+        )
         return {"tripId": trip_id, "noData": True, "state": safe_state, "snapshotWritten": nodata_snap_written}
 
     legs_cfg = t.get("legs") if isinstance(t.get("legs"), list) else []
@@ -1487,6 +1548,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return {"tripId": trip_id, "conflict": True}
+        emit_dynamodb_error("TripsTable", "trip_update", exc, service="fogmode-evaluator", request_id=req_id)
         raise
 
     # Persist immutable evaluation + prospective prediction snapshot (configurable TTL, default 180 days)
@@ -1559,7 +1621,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             else:
                 # Never drop a committed passenger SNS alert because of a transient snapshot write error.
                 snapshot_skipped_reason = "write_failed"
-                print(json.dumps({"level": "ERROR", "msg": "snapshot_put_failed", "tripId": trip_id, "err": err_code}))
+                emit_metrics({"SnapshotWriteFailure": 1}, dimensions={"Service": "fogmode-evaluator"})
+                emit_dynamodb_error("SnapshotsTable", "snapshot_put", exc, service="fogmode-evaluator", request_id=req_id)
 
     alert_delivered = False
     if alert:
@@ -1663,35 +1726,56 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 MessageAttributes={"tripId": {"DataType": "String", "StringValue": trip_id}},
             )
             alert_delivered = True
+            emit_metrics({"SnsPublishSuccess": 1}, dimensions={"Service": "fogmode-evaluator"})
         except ClientError as exc:
-            print(json.dumps({"level": "ERROR", "msg": "sns_publish_failed", "tripId": trip_id, "err": str(exc)}))
+            emit_metrics({"SnsPublishFailure": 1}, dimensions={"Service": "fogmode-evaluator"})
+            log_event(
+                severity="ERROR",
+                service="fogmode-evaluator",
+                operation="sns_publish",
+                request_id=req_id,
+                outcome="failure",
+                error_category="sns_error",
+                fields={"msg": "sns_publish_failed", "tripId": trip_id, "errorCode": exc.response.get("Error", {}).get("Code", "ClientError")},
+            )
 
     if finished_sim:
-        _stop_schedule(trip_id)
+        _stop_schedule(trip_id, request_id=req_id)
         if t.get("email"):
             remove_trip_from_email_subscription(sns, TOPIC, str(t["email"]), trip_id)
 
-    # Structured CloudWatch log (and EMF-ready fields)
-    print(
-        json.dumps(
-            {
-                "tripId": trip_id,
-                "nowMin": round(now_min, 1),
-                "p": round(p, 3) if p is not None else None,
-                "riskScore": round(p, 3) if p is not None else None,
-                "state": state,
-                "uncertaintyLevel": uncertainty_level,
-                "confidence": confidence,
-                "weatherIsPartial": weather_is_partial,
-                "staleMin": round(stale_combined, 1) if stale_combined is not None else None,
-                "staleMinLeg1": round(assessment.stale_min_leg1, 1) if assessment.stale_min_leg1 is not None else None,
-                "staleMinLeg2": round(assessment.stale_min_leg2, 1) if assessment.stale_min_leg2 is not None else None,
-                "alert": alert,
-                "alertDelivered": alert_delivered,
-                "why": why,
-                "fog": fog_level,
-            }
-        )
+    eval_dur_ms = (time.monotonic() - start_mono) * 1000.0
+    emit_metrics(
+        {"EvaluationSuccess": 1, "EvaluationDuration": eval_dur_ms},
+        dimensions={"Service": "fogmode-evaluator"},
+        units={"EvaluationSuccess": "Count", "EvaluationDuration": "Milliseconds"},
+    )
+    log_event(
+        severity="INFO",
+        service="fogmode-evaluator",
+        operation="evaluate_trip",
+        request_id=req_id,
+        outcome="success",
+        duration_ms=eval_dur_ms,
+        fields={
+            "tripId": trip_id,
+            "trigger": trigger,
+            "nowMin": round(now_min, 1),
+            "p": round(p, 3) if p is not None else None,
+            "riskScore": round(p, 3) if p is not None else None,
+            "state": state,
+            "uncertaintyLevel": uncertainty_level,
+            "confidence": confidence,
+            "weatherIsPartial": weather_is_partial,
+            "staleMin": round(stale_combined, 1) if stale_combined is not None else None,
+            "staleMinLeg1": round(assessment.stale_min_leg1, 1) if assessment.stale_min_leg1 is not None else None,
+            "staleMinLeg2": round(assessment.stale_min_leg2, 1) if assessment.stale_min_leg2 is not None else None,
+            "alert": alert,
+            "alertDelivered": alert_delivered,
+            "why": why,
+            "fog": fog_level,
+            "snapshotWritten": snapshot_written,
+        },
     )
     return {
         "tripId": trip_id,

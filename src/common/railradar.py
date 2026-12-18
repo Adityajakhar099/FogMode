@@ -15,6 +15,7 @@ from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
 
 from common.fogmode_risk import normalize_train_status
+from common.observability import categorize_error, emit_metrics, log_event
 
 BASE_URL = "https://api.railradar.in/v1"
 LIVE_CACHE_TTL_S = 300.0      # 5 minutes per live train query
@@ -65,6 +66,15 @@ def _get_json(path: str, ttl_s: float = LIVE_CACHE_TTL_S, timeout_s: float = 6.0
 
     key = _get_api_key()
     if not key:
+        emit_metrics({"ProviderRequestFailure": 1}, dimensions={"Provider": "railradar"})
+        log_event(
+            severity="WARN",
+            service="fogmode-common",
+            operation="railradar_fetch",
+            outcome="failure",
+            error_category="auth",
+            fields={"reason": "missing_api_key"},
+        )
         return None
 
     url = f"{BASE_URL}{path}"
@@ -76,14 +86,50 @@ def _get_json(path: str, ttl_s: float = LIVE_CACHE_TTL_S, timeout_s: float = 6.0
             "User-Agent": "FogMode/1.0",
         },
     )
+    t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             payload = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_constant)
+        dur_ms = (time.monotonic() - t0) * 1000.0
         if isinstance(payload, dict) and payload.get("success") and isinstance(payload.get("data"), dict):
             _RESP_CACHE[path] = (now, payload["data"])
+            emit_metrics(
+                {"ProviderRequestSuccess": 1, "ProviderLatency": dur_ms},
+                dimensions={"Provider": "railradar"},
+                units={"ProviderRequestSuccess": "Count", "ProviderLatency": "Milliseconds"},
+            )
             return payload["data"]
+        emit_metrics(
+            {"ProviderRequestFailure": 1, "ProviderLatency": dur_ms},
+            dimensions={"Provider": "railradar"},
+            units={"ProviderRequestFailure": "Count", "ProviderLatency": "Milliseconds"},
+        )
+        log_event(
+            severity="WARN",
+            service="fogmode-common",
+            operation="railradar_fetch",
+            outcome="failure",
+            error_category="upstream_error",
+            duration_ms=dur_ms,
+            fields={"reason": "unsuccessful_payload"},
+        )
         return None
-    except Exception:
+    except Exception as exc:
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        emit_metrics(
+            {"ProviderRequestFailure": 1, "ProviderLatency": dur_ms},
+            dimensions={"Provider": "railradar"},
+            units={"ProviderRequestFailure": "Count", "ProviderLatency": "Milliseconds"},
+        )
+        log_event(
+            severity="WARN",
+            service="fogmode-common",
+            operation="railradar_fetch",
+            outcome="failure",
+            error_category=categorize_error(exc),
+            duration_ms=dur_ms,
+            fields={"errorType": type(exc).__name__},
+        )
         return None
 
 

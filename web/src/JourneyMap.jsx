@@ -521,7 +521,12 @@ export default function JourneyMap({ trip, stations, options = [], isSim, focusT
 
     // 8. Live Moving Train 2 Marker
     if (pos2) {
-      const delay2 = trip?.muConn != null && Number(trip.muConn) > 0 ? `+${Math.round(Number(trip.muConn))}m` : "On time";
+      const delay2 =
+        trip?.muConn == null || trip?.leg2DataStatus === "MISSING" || trip?.leg2DataStatus === "UNKNOWN"
+          ? "Sched."
+          : Number(trip.muConn) > 0
+            ? `+${Math.round(Number(trip.muConn))}m`
+            : "On time";
       const tag2 =
         t2Phase === "DEPARTED"
           ? `T2 ${trip?.leg2?.train} · DEPARTED!`

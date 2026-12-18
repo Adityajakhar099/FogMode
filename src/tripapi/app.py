@@ -27,6 +27,13 @@ from common.fogmode_risk import (
     _validate_rho,
     cautious_eta_delay,
 )
+from common.observability import (
+    categorize_error,
+    emit_dynamodb_error,
+    emit_metrics,
+    extract_request_id,
+    log_event,
+)
 from common.providers import SCENARIO_DIR
 from common.recommend import RecommendationResult, recommend_services
 from common.sns_filters import ensure_email_subscription, remove_trip_from_email_subscription
@@ -199,7 +206,7 @@ def _check_rate_limit(
         code = exc.response.get("Error", {}).get("Code", "")
         if code == "ConditionalCheckFailedException":
             return False
-        print(json.dumps({"level": "WARN", "msg": f"{namespace}_rate_limit_ddb_error", "errCode": code}))
+        emit_dynamodb_error("TripsTable", f"{namespace}_rate_limit", exc, service="fogmode-tripapi")
         return False
 
 
@@ -242,7 +249,11 @@ def _clean(obj: Any) -> Any:
 def _resp(status: int, body: Any) -> Dict[str, Any]:
     return {
         "statusCode": status,
-        "headers": {"Content-Type": "application/json"},
+        "headers": {
+            "Content-Type": "application/json",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
         "body": json.dumps(_clean(body)),
     }
 
@@ -886,7 +897,11 @@ def _create_trip(
     expires_utc = max(now_utc + timedelta(days=1), end_utc + timedelta(hours=12))
     item["expiresAt"] = int(expires_utc.timestamp())
 
-    TRIPS.put_item(Item=_dec(item), ConditionExpression="attribute_not_exists(tripId)")
+    try:
+        TRIPS.put_item(Item=_dec(item), ConditionExpression="attribute_not_exists(tripId)")
+    except ClientError as exc:
+        emit_dynamodb_error("TripsTable", "create_trip_put", exc, service="fogmode-tripapi")
+        raise
 
     # Create per-trip EventBridge Scheduler heartbeat (auto-deletes on completion)
     if provider == "sim":
@@ -895,21 +910,33 @@ def _create_trip(
         rate_expr = "rate(10 minutes)"
     else:
         rate_expr = "rate(5 minutes)"
-    scheduler.create_schedule(
-        Name=f"fog-{trip_id}",
-        GroupName="default",
-        ScheduleExpression=rate_expr,
-        StartDate=now_utc,
-        EndDate=end_utc,
-        FlexibleTimeWindow={"Mode": "OFF"},
-        ActionAfterCompletion="DELETE",
-        Target={
-            "Arn": EVALUATOR_ARN,
-            "RoleArn": SCHEDULER_ROLE_ARN,
-            "Input": json.dumps({"tripId": trip_id, "trigger": "scheduled"}),
-            "RetryPolicy": {"MaximumRetryAttempts": 2},
-        },
-    )
+    try:
+        scheduler.create_schedule(
+            Name=f"fog-{trip_id}",
+            GroupName="default",
+            ScheduleExpression=rate_expr,
+            StartDate=now_utc,
+            EndDate=end_utc,
+            FlexibleTimeWindow={"Mode": "OFF"},
+            ActionAfterCompletion="DELETE",
+            Target={
+                "Arn": EVALUATOR_ARN,
+                "RoleArn": SCHEDULER_ROLE_ARN,
+                "Input": json.dumps({"tripId": trip_id, "trigger": "scheduled"}),
+                "RetryPolicy": {"MaximumRetryAttempts": 2},
+            },
+        )
+    except ClientError as exc:
+        emit_metrics({"SchedulerOperationFailure": 1}, dimensions={"Service": "fogmode-tripapi"})
+        log_event(
+            severity="ERROR",
+            service="fogmode-tripapi",
+            operation="scheduler_create",
+            outcome="failure",
+            error_category=categorize_error(exc),
+            fields={"tripId": trip_id, "errorCode": exc.response.get("Error", {}).get("Code", "ClientError")},
+        )
+        raise
 
     sub_status = "none"
     if email:
@@ -917,6 +944,14 @@ def _create_trip(
 
     # Run initial evaluation immediately so the UI gets its first risk number right away
     first_eval = _invoke_evaluator(trip_id, trigger="creation")
+    emit_metrics({"TripCreateSuccess": 1}, dimensions={"Service": "fogmode-tripapi"})
+    log_event(
+        severity="INFO",
+        service="fogmode-tripapi",
+        operation="create_trip",
+        outcome="success",
+        fields={"tripId": trip_id, "provider": provider, "transferCount": len(transfers_list)},
+    )
     return _resp(201, {"tripId": trip_id, "subscriptionStatus": sub_status, "initial": first_eval})
 
 
@@ -1129,7 +1164,7 @@ def _explain_trip_route(trip_id: str, body: Dict[str, Any], user_id: Optional[st
     if not _is_owner(t, user_id):
         return _resp(403, {"error": "Forbidden"})
     rec = _lookup_recommendations(t, user_id=user_id)
-    question = str(body.get("question", ""))
+    question = str(body.get("question") or "")[:500]
     return _resp(200, explain_trip(_clean(t), rec.options, question=question, recommendations=rec.to_dict()))
 
 
@@ -1183,6 +1218,7 @@ def _patch_trip(trip_id: str, body: Dict[str, Any], user_id: Optional[str] = Non
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return _resp(404, {"error": "Trip not found"})
+        emit_dynamodb_error("TripsTable", "patch_trip_update", exc, service="fogmode-tripapi")
         raise
     return _resp(200, {"tripId": trip_id, "updated": allowed})
 
@@ -1211,11 +1247,22 @@ def _delete_trip(trip_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return _resp(404, {"error": "Trip not found"})
+        emit_dynamodb_error("TripsTable", "delete_trip_update", exc, service="fogmode-tripapi")
         raise
     try:
         scheduler.delete_schedule(Name=f"fog-{trip_id}", GroupName="default")
-    except ClientError:
-        pass
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code != "ResourceNotFoundException":
+            emit_metrics({"SchedulerOperationFailure": 1}, dimensions={"Service": "fogmode-tripapi"})
+            log_event(
+                severity="WARN",
+                service="fogmode-tripapi",
+                operation="scheduler_delete",
+                outcome="failure",
+                error_category=categorize_error(exc),
+                fields={"tripId": trip_id, "errorCode": code},
+            )
     if existing.get("email"):
         remove_trip_from_email_subscription(sns, ALERT_TOPIC_ARN, str(existing["email"]), trip_id)
     return _resp(200, {"tripId": trip_id, "status": "ENDED"})
@@ -1306,6 +1353,8 @@ def _list_scenarios() -> Dict[str, Any]:
 
 
 def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    start_mono = time.monotonic()
+    req_id = extract_request_id(event, context)
     method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
     path = event.get("rawPath", "/")
     path_params = event.get("pathParameters") or {}
@@ -1324,6 +1373,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
         raw_body = event.get("body")
         if raw_body:
+            if isinstance(raw_body, str) and len(raw_body.encode("utf-8")) > 65_536:
+                return _resp(413, {"error": "Request body too large (max 64 KB)."})
             try:
                 body = json.loads(raw_body)
             except (ValueError, TypeError):
@@ -1394,6 +1445,18 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             return _explain_trip_route(path_params["id"], body, user_id=user_id)
         return _resp(404, {"error": f"Unknown route {method} {path}"})
     except Exception as exc:
+        dur_ms = (time.monotonic() - start_mono) * 1000.0
+        if method == "POST" and path == "/trips":
+            emit_metrics({"TripCreateFailure": 1}, dimensions={"Service": "fogmode-tripapi"})
         # Log only non-sensitive metadata (never headers, tokens, or raw request body)
-        print(json.dumps({"level": "ERROR", "msg": "tripapi_unhandled_error", "method": method, "path": path, "errType": type(exc).__name__}))
+        log_event(
+            severity="ERROR",
+            service="fogmode-tripapi",
+            operation="http_request",
+            request_id=req_id,
+            outcome="failure",
+            error_category=categorize_error(exc),
+            duration_ms=dur_ms,
+            fields={"msg": "tripapi_unhandled_error", "method": method, "path": path, "errType": type(exc).__name__},
+        )
         return _resp(500, {"error": "Internal server error"})

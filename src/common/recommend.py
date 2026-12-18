@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from common.fogmode_risk import STALE_THRESHOLD_MIN, TrainStatus, normalize_train_status
+from common.observability import emit_dynamodb_error, emit_metrics
 
 TIMETABLE_CSV = Path(__file__).resolve().parents[1] / "data" / "timetable_demo.csv"
 DEFAULT_SAFETY_MARGIN_MIN = 15.0
@@ -204,11 +205,15 @@ def _query_ddb_station_rows(table: Any, station: str) -> Tuple[List[Dict[str, An
                 return rows, malformed, None
             key_sig = repr(sorted(next_key.items())) if isinstance(next_key, dict) else repr(next_key)
             if key_sig in seen_keys:
+                emit_metrics({"RecommendationFailure": 1}, dimensions={"Service": "fogmode-common"})
                 return rows, malformed, "dynamodb_pagination_loop_detected"
             seen_keys.add(key_sig)
             last_key = next_key
+        emit_metrics({"RecommendationFailure": 1}, dimensions={"Service": "fogmode-common"})
         return rows, malformed, "dynamodb_pagination_limit_reached"
     except Exception as exc:
+        emit_dynamodb_error("TimetableTable", "timetable_query", exc, service="fogmode-common")
+        emit_metrics({"RecommendationFailure": 1}, dimensions={"Service": "fogmode-common"})
         return rows, malformed, f"dynamodb_query_failed: {type(exc).__name__}"
 
 
