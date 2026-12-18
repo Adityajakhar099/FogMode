@@ -65,6 +65,10 @@ export const api = {
   },
   railradarTrain: (number, withLive = true) =>
     req(`/railradar/train/${encodeURIComponent(number)}${withLive ? "?live=1" : ""}`),
+  getProfile: () => req("/me"),
+  updateProfile: (payload) => req("/me", { method: "PATCH", body: JSON.stringify(payload) }),
+  addSearchHistory: (payload) => req("/me/history", { method: "POST", body: JSON.stringify(payload) }),
+  clearSearchHistory: () => req("/me/history", { method: "DELETE" }),
   listTrips: () => req("/trips"),
   createTrip: (payload) => req("/trips", { method: "POST", body: JSON.stringify(payload) }),
   getTrip: (id) => req(`/trips/${encodeURIComponent(id)}`),

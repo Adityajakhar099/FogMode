@@ -43,6 +43,7 @@ ddb = boto3.resource("dynamodb")
 TRIPS = ddb.Table(os.environ["TRIPS_TABLE"])
 SNAPS = ddb.Table(os.environ["SNAPSHOTS_TABLE"])
 TIMETABLE = ddb.Table(os.environ["TIMETABLE_TABLE"])
+USERS = ddb.Table(os.environ["USERS_TABLE"]) if os.environ.get("USERS_TABLE") else None
 sns = boto3.client("sns")
 scheduler = boto3.client("scheduler")
 lam = boto3.client("lambda")
@@ -903,6 +904,27 @@ def _create_trip(
         emit_dynamodb_error("TripsTable", "create_trip_put", exc, service="fogmode-tripapi")
         raise
 
+    if user_id:
+        _record_search_history(
+            user_id,
+            claim_email or email,
+            {
+                "kind": "journey",
+                "mode": "sim" if provider == "sim" else "live",
+                "leg1Train": leg1_train,
+                "leg1Name": leg1_item.get("trainName", ""),
+                "boardingStn": leg1_item.get("boardingStn", ""),
+                "transferStn": transfer_stn,
+                "leg2Train": leg2_train,
+                "leg2Name": leg2_item.get("trainName", ""),
+                "destStn": dest_stn,
+                "schedArr": eff_sched_arr,
+                "schedDep": eff_sched_dep,
+                "scenario": scenario if provider == "sim" else "",
+                "tripId": trip_id,
+            },
+        )
+
     # Create per-trip EventBridge Scheduler heartbeat (auto-deletes on completion)
     if provider == "sim":
         rate_expr = "rate(1 minute)"
@@ -1089,6 +1111,189 @@ def _list_trips(user_id: Optional[str]) -> Dict[str, Any]:
     items = _query_user_trips(user_id)
     items.sort(key=lambda r: float(r.get("originEpoch") or 0), reverse=True)
     return _resp(200, {"trips": items})
+
+
+def _upsert_user_profile(
+    user_id: Optional[str],
+    email: Optional[str] = None,
+    display_name: Optional[str] = None,
+    default_pace: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create or update a persistent user record in UsersTable and return it."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    fallback_name = (email or "").split("@")[0] if email else "Passenger"
+    if not USERS or not user_id:
+        return {
+            "userId": user_id or "",
+            "email": email or "",
+            "displayName": display_name or fallback_name,
+            "defaultPace": default_pace or "normal",
+            "createdAt": now_iso,
+            "lastLoginAt": now_iso,
+            "searchHistory": [],
+        }
+    try:
+        existing = USERS.get_item(Key={"userId": user_id}).get("Item")
+        if not existing:
+            item = {
+                "userId": user_id,
+                "email": (email or "").strip(),
+                "displayName": (display_name or fallback_name).strip()[:80],
+                "defaultPace": default_pace if default_pace in PROFILE_MULTIPLIERS else "normal",
+                "createdAt": now_iso,
+                "lastLoginAt": now_iso,
+                "searchHistory": [],
+            }
+            USERS.put_item(Item=_dec(item))
+            return item
+
+        updates: Dict[str, Any] = {"lastLoginAt": now_iso}
+        if email and not existing.get("email"):
+            updates["email"] = email.strip()
+        if display_name is not None:
+            cleaned = str(display_name).strip()[:80]
+            if cleaned:
+                updates["displayName"] = cleaned
+        if default_pace is not None and default_pace in PROFILE_MULTIPLIERS:
+            updates["defaultPace"] = default_pace
+
+        USERS.update_item(
+            Key={"userId": user_id},
+            UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in updates),
+            ExpressionAttributeNames={f"#{k}": k for k in updates},
+            ExpressionAttributeValues=_dec({f":{k}": v for k, v in updates.items()}),
+        )
+        return {**existing, **updates}
+    except Exception:
+        return {
+            "userId": user_id,
+            "email": email or "",
+            "displayName": display_name or fallback_name,
+            "defaultPace": default_pace or "normal",
+            "createdAt": now_iso,
+            "lastLoginAt": now_iso,
+            "searchHistory": [],
+        }
+
+
+def _record_search_history(user_id: Optional[str], email: Optional[str], entry: Dict[str, Any]) -> None:
+    """Append a deduplicated search/journey entry (max 30) to UsersTable.searchHistory."""
+    if not USERS or not user_id:
+        return
+    try:
+        prof = _upsert_user_profile(user_id, email=email)
+        hist = list(prof.get("searchHistory") or [])
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_entry = {
+            "id": uuid.uuid4().hex[:10],
+            "searchedAt": now_iso,
+            **{k: v for k, v in entry.items() if v is not None and v != ""},
+        }
+        sig = (
+            clean_entry.get("kind"),
+            clean_entry.get("leg1Train"),
+            clean_entry.get("transferStn"),
+            clean_entry.get("leg2Train"),
+            clean_entry.get("destStn"),
+            clean_entry.get("scenario"),
+        )
+        deduped = [
+            h
+            for h in hist
+            if (
+                h.get("kind"),
+                h.get("leg1Train"),
+                h.get("transferStn"),
+                h.get("leg2Train"),
+                h.get("destStn"),
+                h.get("scenario"),
+            )
+            != sig
+        ]
+        new_hist = ([clean_entry] + deduped)[:30]
+        USERS.update_item(
+            Key={"userId": user_id},
+            UpdateExpression="SET #h = :h, #u = :u",
+            ExpressionAttributeNames={"#h": "searchHistory", "#u": "lastLoginAt"},
+            ExpressionAttributeValues=_dec({":h": new_hist, ":u": now_iso}),
+        )
+    except Exception:
+        pass
+
+
+def _get_me(user_id: Optional[str], claim_email: Optional[str]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(401, {"error": "Unauthorized"})
+    prof = _upsert_user_profile(user_id, email=claim_email)
+    trips = _query_user_trips(user_id)
+    trips.sort(key=lambda r: float(r.get("originEpoch") or 0), reverse=True)
+    return _resp(
+        200,
+        {
+            "profile": {
+                "userId": prof.get("userId"),
+                "email": prof.get("email") or claim_email or "",
+                "displayName": prof.get("displayName") or "",
+                "defaultPace": prof.get("defaultPace") or "normal",
+                "createdAt": prof.get("createdAt"),
+                "lastLoginAt": prof.get("lastLoginAt"),
+            },
+            "searchHistory": list(prof.get("searchHistory") or []),
+            "trips": trips,
+        },
+    )
+
+
+def _patch_me(user_id: Optional[str], claim_email: Optional[str], body: Dict[str, Any]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(401, {"error": "Unauthorized"})
+    display_name = body.get("displayName")
+    default_pace = body.get("defaultPace")
+    if default_pace is not None and str(default_pace).strip().lower() not in PROFILE_MULTIPLIERS:
+        return _resp(400, {"error": f"defaultPace must be one of: {', '.join(sorted(PROFILE_MULTIPLIERS))}."})
+    prof = _upsert_user_profile(
+        user_id,
+        email=claim_email,
+        display_name=str(display_name) if display_name is not None else None,
+        default_pace=str(default_pace).strip().lower() if default_pace is not None else None,
+    )
+    return _resp(200, {"profile": prof})
+
+
+def _post_me_history(user_id: Optional[str], claim_email: Optional[str], body: Dict[str, Any]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(401, {"error": "Unauthorized"})
+    entry = {
+        "kind": str(body.get("kind") or "journey")[:24],
+        "mode": str(body.get("mode") or "live")[:16],
+        "leg1Train": str(body.get("leg1Train") or "")[:16],
+        "leg1Name": str(body.get("leg1Name") or "")[:80],
+        "boardingStn": str(body.get("boardingStn") or "").upper()[:10],
+        "transferStn": str(body.get("transferStn") or "").upper()[:10],
+        "leg2Train": str(body.get("leg2Train") or "")[:16],
+        "leg2Name": str(body.get("leg2Name") or "")[:80],
+        "destStn": str(body.get("destStn") or "").upper()[:10],
+        "scenario": str(body.get("scenario") or "")[:40],
+        "tripId": str(body.get("tripId") or "")[:40],
+    }
+    _record_search_history(user_id, claim_email, entry)
+    return _get_me(user_id, claim_email)
+
+
+def _delete_me_history(user_id: Optional[str]) -> Dict[str, Any]:
+    if not user_id:
+        return _resp(401, {"error": "Unauthorized"})
+    if USERS:
+        try:
+            USERS.update_item(
+                Key={"userId": user_id},
+                UpdateExpression="SET #h = :empty",
+                ExpressionAttributeNames={"#h": "searchHistory"},
+                ExpressionAttributeValues={":empty": []},
+            )
+        except Exception:
+            pass
+    return _resp(200, {"cleared": True, "searchHistory": []})
 
 
 def _get_trip(trip_id: str, user_id: Optional[str] = None, transfer_index: Optional[int] = None) -> Dict[str, Any]:
@@ -1419,7 +1624,28 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                             "lastUpdatedAt": live.get("last_updated_at"),
                         },
                     }
+            if user_id:
+                _record_search_history(
+                    user_id,
+                    claim_email,
+                    {
+                        "kind": "train_lookup",
+                        "mode": "live",
+                        "leg1Train": str(sched.get("number") or tno),
+                        "leg1Name": str(sched.get("name") or ""),
+                        "boardingStn": str(sched.get("source") or ""),
+                        "destStn": str(sched.get("destination") or ""),
+                    },
+                )
             return _resp(200, sched)
+        if method == "GET" and path == "/me":
+            return _get_me(user_id, claim_email)
+        if method == "PATCH" and path == "/me":
+            return _patch_me(user_id, claim_email, body)
+        if method == "POST" and path == "/me/history":
+            return _post_me_history(user_id, claim_email, body)
+        if method == "DELETE" and path == "/me/history":
+            return _delete_me_history(user_id)
         if method == "GET" and path == "/trips":
             return _list_trips(user_id)
         if method == "POST" and path == "/trips":

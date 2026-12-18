@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   ArrowRight,
   Bell,
+  Clock,
   CloudFog,
   FastForward,
+  History,
   LogOut,
   MapPin,
   MessageSquare,
@@ -16,6 +18,8 @@ import {
   Search,
   ShieldCheck,
   Train,
+  Trash2,
+  User,
   WifiOff
 } from "lucide-react";
 import {
@@ -78,12 +82,20 @@ export default function App() {
   const authConfigured = isAuthConfigured();
   const [session, setSession] = useState(() => (authConfigured ? loadSession() : null));
   const [authView, setAuthView] = useState("signin"); // "signin" | "signup" | "confirm"
+  const [authName, setAuthName] = useState("");
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authCode, setAuthCode] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [authNotice, setAuthNotice] = useState("");
   const [savedTrips, setSavedTrips] = useState([]);
+  const [userProfile, setUserProfile] = useState(null);
+  const [searchHistory, setSearchHistory] = useState([]);
+  const [profileNameInput, setProfileNameInput] = useState("");
+  const [profilePaceInput, setProfilePaceInput] = useState("normal");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileSavedMsg, setProfileSavedMsg] = useState("");
+  const pendingDisplayNameRef = useRef("");
 
   const [apiOk, setApiOk] = useState(null);
   const [mode, setMode] = useState("live"); // "live" | "demo"
@@ -159,6 +171,11 @@ export default function App() {
         setTripId(null);
         setData(null);
         setSavedTrips([]);
+    setUserProfile(null);
+    setSearchHistory([]);
+    setProfileNameInput("");
+    setProfileSavedMsg("");
+    setMode("live");
         setEmail("");
         setDemoForm((prev) => ({ ...prev, email: "" }));
         setTrain1Data(null);
@@ -492,19 +509,108 @@ export default function App() {
     }
   };
 
-  // Pre-fill alert email from authenticated account & fetch user's saved trips
+  const refreshUserHistory = async () => {
+    if (!authConfigured || !session) return;
+    try {
+      const me = await api.getProfile();
+      if (me?.profile) {
+        setUserProfile(me.profile);
+        setProfileNameInput(me.profile.displayName || "");
+        setProfilePaceInput(me.profile.defaultPace || "normal");
+        if (me.profile.defaultPace) setPace(me.profile.defaultPace);
+      }
+      if (Array.isArray(me?.searchHistory)) setSearchHistory(me.searchHistory);
+      if (Array.isArray(me?.trips)) setSavedTrips(me.trips);
+    } catch {
+      api
+        .listTrips()
+        .then((res) => setSavedTrips(res.trips || []))
+        .catch(() => {});
+    }
+  };
+
+  // Pre-fill alert email from authenticated account & sync DynamoDB user profile + history
   useEffect(() => {
     if (session?.email) {
       setEmail((prev) => prev || session.email);
       setDemoForm((prev) => (prev.email ? prev : { ...prev, email: session.email }));
     }
     if (authConfigured && session && !tripId) {
-      api
-        .listTrips()
-        .then((res) => setSavedTrips(res.trips || []))
-        .catch(() => {});
+      if (pendingDisplayNameRef.current) {
+        const nm = pendingDisplayNameRef.current;
+        pendingDisplayNameRef.current = "";
+        api
+          .updateProfile({ displayName: nm })
+          .catch(() => {})
+          .finally(() => refreshUserHistory());
+      } else {
+        refreshUserHistory();
+      }
     }
   }, [authConfigured, session, tripId]);
+
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    setSavingProfile(true);
+    setProfileSavedMsg("");
+    setError("");
+    try {
+      const res = await api.updateProfile({
+        displayName: profileNameInput.trim(),
+        defaultPace: profilePaceInput
+      });
+      if (res?.profile) {
+        setUserProfile(res.profile);
+        setPace(res.profile.defaultPace || "normal");
+      }
+      setProfileSavedMsg("Profile saved to database.");
+    } catch (err) {
+      setError(err?.message || "Could not save profile.");
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleClearHistory = async () => {
+    setError("");
+    try {
+      await api.clearSearchHistory();
+      setSearchHistory([]);
+    } catch (err) {
+      setError(err?.message || "Could not clear search history.");
+    }
+  };
+
+  const handleReplayHistoryItem = async (item) => {
+    setError("");
+    if (item.tripId) {
+      const existing = savedTrips.find((t) => t.tripId === item.tripId);
+      if (existing) {
+        setTripId(item.tripId);
+        return;
+      }
+    }
+    if (item.mode === "sim") {
+      setMode("demo");
+      setDemoForm((prev) => ({
+        ...prev,
+        leg1Train: item.leg1Train || prev.leg1Train,
+        leg2Train: item.leg2Train || prev.leg2Train,
+        transferStn: item.transferStn || prev.transferStn,
+        destStn: item.destStn || prev.destStn,
+        scenario: item.scenario || prev.scenario
+      }));
+      return;
+    }
+    setMode("live");
+    if (item.leg1Train) {
+      setTrain1No(item.leg1Train);
+      await loadTrain1(item.leg1Train);
+    }
+    if (item.leg2Train) {
+      setTrain2No(item.leg2Train);
+    }
+  };
 
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
@@ -519,6 +625,9 @@ export default function App() {
         setAuthPassword("");
       } else if (authView === "signup") {
         await signUp(authEmail, authPassword);
+        if (authName.trim()) {
+          pendingDisplayNameRef.current = authName.trim();
+        }
         setAuthPassword("");
         setAuthView("confirm");
         setAuthNotice("Account created. Check your email for the verification code.");
@@ -542,6 +651,11 @@ export default function App() {
     setTripId(null);
     setData(null);
     setSavedTrips([]);
+    setUserProfile(null);
+    setSearchHistory([]);
+    setProfileNameInput("");
+    setProfileSavedMsg("");
+    setMode("live");
     setEmail("");
     setDemoForm((prev) => ({ ...prev, email: "" }));
     setTrain1Data(null);
@@ -683,6 +797,21 @@ export default function App() {
               >
                 Demo Simulator
               </button>
+              {authConfigured && session && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "history"}
+                  className={`mode-btn ${mode === "history" ? "active" : ""}`}
+                  onClick={() => {
+                    setMode("history");
+                    setError("");
+                    refreshUserHistory();
+                  }}
+                >
+                  History ({savedTrips.length + searchHistory.length})
+                </button>
+              )}
             </div>
           )}
           {apiOk === true && <span className="pill ok">API Connected</span>}
@@ -694,7 +823,24 @@ export default function App() {
           )}
           {session?.email && (
             <>
-              <span className="pill">{session.email}</span>
+              <span className="pill">
+                <User size={13} aria-hidden="true" /> {userProfile?.displayName || session.email}
+              </span>
+              {trip && (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={() => {
+                    setAutoPlay(false);
+                    setTripId(null);
+                    setData(null);
+                    setMode("history");
+                    refreshUserHistory();
+                  }}
+                >
+                  <History size={13} aria-hidden="true" /> History
+                </button>
+              )}
               <button type="button" className="btn btn-outline btn-sm" onClick={handleSignOut}>
                 Sign Out
               </button>
@@ -735,6 +881,18 @@ export default function App() {
                 : "Sign in to track your personal two-train journeys and receive SNS delay alerts."}
             </p>
             <form onSubmit={handleAuthSubmit}>
+              {authView === "signup" && (
+                <label className="auth-field">
+                  Full Name
+                  <input
+                    type="text"
+                    autoComplete="name"
+                    value={authName}
+                    onChange={(e) => setAuthName(e.target.value)}
+                    placeholder="e.g. Aditya Jakhar"
+                  />
+                </label>
+              )}
               <label className="auth-field">
                 Email
                 <input
@@ -834,7 +992,150 @@ export default function App() {
               </div>
             </section>
           )}
-          {mode === "live" ? (
+          {mode === "history" ? (
+            <>
+              {/* USER PROFILE & SESSION CARD (STORED IN DYNAMODB UsersTable) */}
+              <section className="step-card">
+                <div className="step-header">
+                  <div className="step-title">
+                    <User size={18} color="#0B57D0" aria-hidden="true" /> My Account & Session
+                  </div>
+                  <span className="badge live">Saved in AWS DynamoDB</span>
+                </div>
+                <form onSubmit={handleSaveProfile}>
+                  <div className="form-grid" style={{ marginTop: 0 }}>
+                    <label>
+                      Full Name
+                      <input
+                        value={profileNameInput}
+                        onChange={(e) => setProfileNameInput(e.target.value)}
+                        placeholder="Your name"
+                      />
+                    </label>
+                    <label>
+                      Verified Email
+                      <input value={userProfile?.email || session?.email || ""} disabled />
+                    </label>
+                    <label>
+                      Default Platform-Change Pace
+                      <select
+                        value={profilePaceInput}
+                        onChange={(e) => setProfilePaceInput(e.target.value)}
+                      >
+                        <option value="easy">Easy (0.75x)</option>
+                        <option value="normal">Normal (1.0x)</option>
+                        <option value="slow">Slow (1.5x — elders / wheelchair)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    <button type="submit" className="btn btn-primary btn-sm" disabled={savingProfile}>
+                      {savingProfile ? "Saving..." : "Save Profile"}
+                    </button>
+                    {profileSavedMsg && <span className="badge live">{profileSavedMsg}</span>}
+                    {userProfile?.lastLoginAt && (
+                      <span className="muted" style={{ fontSize: "0.78rem" }}>
+                        Last sign-in: {new Date(userProfile.lastLoginAt).toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+                </form>
+              </section>
+
+              {/* PAST & ACTIVE JOURNEYS */}
+              <section className="step-card">
+                <div className="step-header">
+                  <div className="step-title">
+                    <History size={18} color="#0B57D0" aria-hidden="true" /> Past & Active Journeys ({savedTrips.length})
+                  </div>
+                  <button type="button" className="btn btn-outline btn-sm" onClick={refreshUserHistory}>
+                    <RefreshCw size={13} aria-hidden="true" /> Refresh
+                  </button>
+                </div>
+                {savedTrips.length === 0 ? (
+                  <p className="muted" style={{ margin: 0 }}>
+                    No journeys recorded yet. Start watching a live or demo journey and it will appear here.
+                  </p>
+                ) : (
+                  savedTrips.map((st) => {
+                    const isActive = st.status === "ACTIVE";
+                    const pct = st.lastP != null ? `${Math.round(Number(st.lastP) * 100)}%` : "—";
+                    const createdLabel = st.originEpoch
+                      ? new Date(Number(st.originEpoch) * 1000).toLocaleString()
+                      : "";
+                    return (
+                      <div key={st.tripId} className="option-item">
+                        <div>
+                          <div style={{ fontWeight: 700, color: "#0B1F3A", fontSize: "0.9rem" }}>
+                            {st.leg1?.train} → {st.transferStn} → {st.leg2?.train} ({st.destStn})
+                          </div>
+                          <div className="muted" style={{ fontSize: "0.78rem" }}>
+                            {st.provider === "sim" ? `Demo (${st.scenario})` : "Live RailRadar"} · Risk:{" "}
+                            <strong>{st.state || "UNKNOWN"}</strong> ({pct})
+                            {createdLabel ? ` · ${createdLabel}` : ""}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className={`badge ${isActive ? "live" : ""}`}>
+                            {isActive ? "ACTIVE" : "ENDED"}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => setTripId(st.tripId)}
+                          >
+                            {isActive ? "Resume" : "View"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </section>
+
+              {/* PAST SEARCHES */}
+              <section className="step-card">
+                <div className="step-header">
+                  <div className="step-title">
+                    <Clock size={18} color="#FF9900" aria-hidden="true" /> Recent Searches ({searchHistory.length})
+                  </div>
+                  {searchHistory.length > 0 && (
+                    <button type="button" className="btn btn-danger btn-sm" onClick={handleClearHistory}>
+                      <Trash2 size={13} aria-hidden="true" /> Clear History
+                    </button>
+                  )}
+                </div>
+                {searchHistory.length === 0 ? (
+                  <p className="muted" style={{ margin: 0 }}>
+                    Every train lookup and journey search you run while signed in is automatically saved here.
+                  </p>
+                ) : (
+                  searchHistory.map((h) => (
+                    <div key={h.id || `${h.searchedAt}-${h.leg1Train}`} className="option-item">
+                      <div>
+                        <div style={{ fontWeight: 700, color: "#0B1F3A", fontSize: "0.88rem" }}>
+                          {h.kind === "train_lookup"
+                            ? `Train ${h.leg1Train}${h.leg1Name ? ` · ${h.leg1Name}` : ""}`
+                            : `${h.leg1Train} → ${h.transferStn} → ${h.leg2Train}${h.destStn ? ` (${h.destStn})` : ""}`}
+                        </div>
+                        <div className="muted" style={{ fontSize: "0.76rem" }}>
+                          {h.kind === "train_lookup" ? "Route Lookup" : h.mode === "sim" ? `Demo (${h.scenario})` : "Live Journey"}
+                          {h.searchedAt ? ` · ${new Date(h.searchedAt).toLocaleString()}` : ""}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() => handleReplayHistoryItem(h)}
+                      >
+                        Load Again
+                      </button>
+                    </div>
+                  ))
+                )}
+              </section>
+            </>
+          ) : mode === "live" ? (
             <form onSubmit={handleStartLiveTrip}>
               {/* STEP 1: TRAIN 1 */}
               <section className="step-card">
