@@ -1764,3 +1764,285 @@ details.diag-box summary {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ===== SMOOTH SUNRISE / SUNSET LIGHT <-> DARK THEME ===== */
+body,
+.topbar,
+.hero-section,
+.partner-strip,
+.hero-search-pill,
+.step-card,
+.card,
+.compact-card,
+.pace-btn,
+.btn-outline,
+.left-panel,
+.kv,
+.option-item,
+.alert-item,
+input,
+select {
+  transition: background-color 1.15s ease, color 0.9s ease, border-color 0.9s ease, box-shadow 0.9s ease;
+}
+
+.theme-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--navy);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  transition: transform 0.16s ease, border-color 0.2s ease, background 0.3s ease, color 0.3s ease;
+}
+
+.theme-toggle-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+}
+
+[data-theme="dark"] {
+  --navy: #f1f2ff;
+  --navy-2: #e2e5ff;
+  --indigo: #8a96f5;
+  --blue: #8a96f5;
+  --bg: #0c102b;
+  --hero-bg: #0f1333;
+  --strip-bg: #13183d;
+  --card: #161c45;
+  --line: #283066;
+  --text: #eceeff;
+  --muted: #9da4d4;
+}
+
+[data-theme="dark"] body,
+body.dark-theme {
+  background: #0c102b;
+  color: #eceeff;
+}
+
+[data-theme="dark"] .topbar {
+  background: rgba(15, 19, 51, 0.92);
+  border-bottom-color: #252c61;
+  color: #f1f2ff;
+}
+
+[data-theme="dark"] .mode-btn {
+  color: #9ba3d4;
+}
+
+[data-theme="dark"] .mode-btn:hover,
+[data-theme="dark"] .mode-btn.active {
+  color: #ffffff;
+}
+
+[data-theme="dark"] .pill {
+  background: #1d2457;
+  color: #e4e7ff;
+  border-color: #313a78;
+}
+
+[data-theme="dark"] .pill.ok {
+  background: rgba(22, 163, 74, 0.18);
+  color: #86efac;
+  border-color: rgba(74, 222, 128, 0.35);
+}
+
+[data-theme="dark"] .pill.offline {
+  background: rgba(242, 44, 102, 0.18);
+  color: #fda4af;
+  border-color: rgba(242, 44, 102, 0.4);
+}
+
+[data-theme="dark"] .nav-pill-outline,
+[data-theme="dark"] .end-journey-btn {
+  background: rgba(242, 44, 102, 0.12);
+  color: #ff7aa0;
+  border-color: rgba(242, 44, 102, 0.55);
+}
+
+[data-theme="dark"] .nav-pill-outline:hover,
+[data-theme="dark"] .end-journey-btn:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+[data-theme="dark"] .hero-section {
+  background: linear-gradient(180deg, #0f1333 0%, #161c47 100%);
+}
+
+[data-theme="dark"] .hero-title {
+  color: #f6f7ff;
+  text-shadow: 0 4px 22px rgba(0, 0, 0, 0.32);
+}
+
+[data-theme="dark"] .hero-subtitle,
+[data-theme="dark"] .hero-quick-hint {
+  color: #a8afd9;
+}
+
+[data-theme="dark"] .hero-search-pill {
+  background: #1a2152;
+  border-color: #323b7c;
+  box-shadow: 0 18px 42px rgba(3, 5, 22, 0.52);
+}
+
+[data-theme="dark"] .hero-pill-field input {
+  color: #ffffff;
+}
+
+[data-theme="dark"] .hero-pill-field input::placeholder {
+  color: #8c94c9;
+}
+
+[data-theme="dark"] .hero-pill-divider {
+  background: #303978;
+}
+
+[data-theme="dark"] .partner-strip {
+  background: #12173c;
+  border-color: #242b5e;
+}
+
+[data-theme="dark"] .partner-logo {
+  color: #9ba3d6;
+}
+
+[data-theme="dark"] .partner-logo:hover {
+  color: #ffffff;
+}
+
+[data-theme="dark"] .step-card,
+[data-theme="dark"] .card,
+[data-theme="dark"] .compact-card,
+[data-theme="dark"] details.diag-box {
+  background: #161c45;
+  border-color: #293169;
+  box-shadow: 0 12px 32px rgba(4, 6, 24, 0.35);
+}
+
+[data-theme="dark"] input,
+[data-theme="dark"] select {
+  background: #101538;
+  border-color: #2d3673;
+  color: #f4f5ff;
+}
+
+[data-theme="dark"] input:focus,
+[data-theme="dark"] select:focus {
+  background: #141a44;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(242, 44, 102, 0.22);
+}
+
+[data-theme="dark"] .pace-btn,
+[data-theme="dark"] .btn-outline,
+[data-theme="dark"] .option-item,
+[data-theme="dark"] .alert-item,
+[data-theme="dark"] .weather-chip {
+  background: #12173b;
+  border-color: #2b336e;
+  color: #eceeff;
+}
+
+[data-theme="dark"] .pace-btn.selected {
+  background: rgba(242, 44, 102, 0.16);
+  border-color: var(--accent);
+}
+
+[data-theme="dark"] .train-pill-bar {
+  background: #1e255c;
+  border-color: #343e85;
+  color: #f1f2ff;
+}
+
+[data-theme="dark"] .auto-info-strip {
+  background: rgba(22, 163, 74, 0.15);
+  border-color: rgba(74, 222, 128, 0.32);
+  color: #bbf7d0;
+}
+
+[data-theme="dark"] .kv {
+  background: #12173c;
+  border-color: #29326b;
+}
+
+[data-theme="dark"] .badge {
+  background: #232b66;
+  color: #e2e5ff;
+}
+
+[data-theme="dark"] .badge.live,
+[data-theme="dark"] .badge.safe {
+  background: rgba(22, 163, 74, 0.22);
+  color: #86efac;
+}
+
+[data-theme="dark"] .badge.warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+}
+
+[data-theme="dark"] .badge.danger {
+  background: rgba(242, 44, 102, 0.22);
+  color: #fda4af;
+}
+
+[data-theme="dark"] .left-panel {
+  background: #0c102b;
+  border-right-color: #262e63;
+}
+
+[data-theme="dark"] .hotel-item:hover,
+[data-theme="dark"] .option-item:hover,
+[data-theme="dark"] .alert-item:hover {
+  background: #1d2458;
+}
+
+[data-theme="dark"] .stay-card-danger {
+  background: rgba(190, 18, 60, 0.14);
+  border-color: rgba(251, 113, 133, 0.45);
+}
+
+[data-theme="dark"] .stay-card-warn {
+  background: rgba(180, 83, 9, 0.16);
+  border-color: rgba(251, 191, 36, 0.42);
+}
+
+[data-theme="dark"] .stay-reason-danger {
+  background: rgba(190, 18, 60, 0.2);
+  border-color: rgba(251, 113, 133, 0.4);
+  color: #ffe4e6;
+}
+
+[data-theme="dark"] .stay-reason-warn {
+  background: rgba(180, 83, 9, 0.22);
+  border-color: rgba(251, 191, 36, 0.4);
+  color: #fef3c7;
+}
+
+[data-theme="dark"] .stay-book-pill {
+  background: #1e265c;
+  color: #f1f2ff;
+  border-color: #3b468f;
+}
+
+[data-theme="dark"] .stay-book-pill.primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+[data-theme="dark"] .fm-loader-overlay {
+  background: rgba(12, 16, 43, 0.86);
+}
+
+[data-theme="dark"] .fm-loader-card {
+  background: #161c45;
+  border-color: #2e3775;
+}

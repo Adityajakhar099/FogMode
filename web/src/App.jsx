@@ -13,6 +13,7 @@ import {
   LogOut,
   MapPin,
   MessageSquare,
+  Moon,
   Pause,
   Play,
   PlusCircle,
@@ -20,6 +21,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Sun,
   Train,
   Trash2,
   User,
@@ -109,6 +111,33 @@ export default function App() {
   const appRootRef = useRef(null);
   const isTestEnv = typeof import.meta !== "undefined" && import.meta.env?.MODE === "test";
   const [bootLoading, setBootLoading] = useState(!isTestEnv);
+  // Living sunrise/sunset theme cycle: "auto" (follows HeroViaduct sun/moon), "light", or "dark"
+  const [themeMode, setThemeMode] = useState("auto");
+  const [isDark, setIsDark] = useState(false);
+
+  const cycleThemeMode = () => {
+    setThemeMode((prev) => {
+      if (prev === "auto") {
+        setIsDark(false);
+        return "light";
+      }
+      if (prev === "light") {
+        setIsDark(true);
+        return "dark";
+      }
+      return "auto";
+    });
+  };
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.body.classList.toggle("dark-theme", isDark);
+    document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
+    return () => {
+      document.body.classList.remove("dark-theme");
+      document.documentElement.removeAttribute("data-theme");
+    };
+  }, [isDark]);
 
   const [apiOk, setApiOk] = useState(null);
   const [mode, setMode] = useState("live"); // "live" | "demo"
@@ -877,7 +906,7 @@ export default function App() {
   }, [mode, Boolean(trip)]);
 
   return (
-    <div ref={appRootRef}>
+    <div ref={appRootRef} data-theme={isDark ? "dark" : "light"}>
       <ThemeLoader
         visible={bootLoading || loading}
         label={
@@ -954,6 +983,20 @@ export default function App() {
           )}
         </div>
         <div className="topbar-right">
+          <button
+            type="button"
+            className="theme-toggle-btn"
+            onClick={cycleThemeMode}
+            title="Click to switch: Auto Sunrise/Sunset → Light → Dark"
+            aria-label={`Theme mode: ${themeMode}`}
+          >
+            {isDark ? (
+              <Moon size={13} color="#fde68a" aria-hidden="true" />
+            ) : (
+              <Sun size={13} color="#f22c66" aria-hidden="true" />
+            )}
+            <span>{themeMode === "auto" ? (isDark ? "Auto · Night" : "Auto · Day") : themeMode === "dark" ? "Dark" : "Light"}</span>
+          </button>
           {apiOk === true && <span className="pill ok">API Connected</span>}
           {apiOk === false && <span className="pill offline">Server Offline</span>}
           {offlineMode && (
@@ -1264,7 +1307,13 @@ export default function App() {
               </div>
             </div>
 
-            <HeroViaduct />
+            <HeroViaduct
+              themeMode={themeMode}
+              isDark={isDark}
+              onAutoThemeChange={(nextDark) => {
+                if (themeMode === "auto") setIsDark(Boolean(nextDark));
+              }}
+            />
           </section>
 
           {/* CAPABILITY / PARTNER STRIP */}
