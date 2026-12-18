@@ -1765,24 +1765,78 @@ details.diag-box summary {
   }
 }
 
-/* ===== SMOOTH SUNRISE / SUNSET LIGHT <-> DARK THEME ===== */
+/* ===== SMOOTH GPU SVG DAY/NIGHT LAYERS & THEME TRANSITIONS ===== */
+.hero-night-fade {
+  opacity: 0;
+  transition: opacity 1.35s ease;
+  will-change: opacity;
+}
+
+.night-scene .hero-night-fade {
+  opacity: 1;
+}
+
+.hero-train-window {
+  fill: #2d3486;
+  transition: fill 1.1s ease;
+}
+
+.night-scene .hero-train-window {
+  fill: #fde68a;
+}
+
+.hero-headlight-cone {
+  opacity: 0.08;
+  transition: opacity 1.1s ease;
+}
+
+.night-scene .hero-headlight-cone {
+  opacity: 0.36;
+}
+
+.hero-lamp-glow {
+  opacity: 0.2;
+  transition: opacity 1.2s ease;
+}
+
+.night-scene .hero-lamp-glow {
+  opacity: 0.96;
+}
+
+.hero-pax-head {
+  fill: #282d75;
+  transition: fill 1s ease;
+}
+
+.night-scene .hero-pax-head {
+  fill: #f1f5f9;
+}
+
 body,
 .topbar,
 .hero-section,
 .partner-strip,
+.left-panel,
+input,
+select {
+  transition: background-color 1.15s ease, color 0.9s ease, border-color 0.9s ease, box-shadow 0.9s ease;
+}
+
 .hero-search-pill,
 .step-card,
 .card,
 .compact-card,
 .pace-btn,
 .btn-outline,
-.left-panel,
 .kv,
 .option-item,
-.alert-item,
-input,
-select {
-  transition: background-color 1.15s ease, color 0.9s ease, border-color 0.9s ease, box-shadow 0.9s ease;
+.alert-item {
+  transition:
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 1.1s ease,
+    color 0.85s ease,
+    border-color 0.35s ease,
+    box-shadow 0.28s ease;
 }
 
 .theme-toggle-btn {

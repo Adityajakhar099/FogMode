@@ -867,38 +867,38 @@ export default function App() {
         gsap.fromTo(
           ".hero-title",
           { y: 24, opacity: 0 },
-          { y: 0, opacity: 1, duration: 0.65, ease: "power3.out", overwrite: "auto" }
+          { y: 0, opacity: 1, duration: 0.65, ease: "power3.out", overwrite: "auto", clearProps: "transform" }
         );
         gsap.fromTo(
           ".hero-subtitle",
           { y: 16, opacity: 0 },
-          { y: 0, opacity: 1, duration: 0.55, delay: 0.1, ease: "power3.out", overwrite: "auto" }
+          { y: 0, opacity: 1, duration: 0.55, delay: 0.1, ease: "power3.out", overwrite: "auto", clearProps: "transform" }
         );
         gsap.fromTo(
           ".hero-search-pill",
           { y: 18, opacity: 0, scale: 0.97 },
-          { y: 0, opacity: 1, scale: 1, duration: 0.6, delay: 0.16, ease: "back.out(1.4)", overwrite: "auto" }
+          { y: 0, opacity: 1, scale: 1, duration: 0.6, delay: 0.16, ease: "back.out(1.4)", overwrite: "auto", clearProps: "transform" }
         );
         gsap.fromTo(
           ".partner-logo",
           { y: 10, opacity: 0 },
-          { y: 0, opacity: 1, duration: 0.45, stagger: 0.06, delay: 0.22, ease: "power2.out", overwrite: "auto" }
+          { y: 0, opacity: 1, duration: 0.45, stagger: 0.06, delay: 0.22, ease: "power2.out", overwrite: "auto", clearProps: "transform" }
         );
         gsap.fromTo(
           ".step-card, .card",
           { y: 20, opacity: 0 },
-          { y: 0, opacity: 1, duration: 0.52, stagger: 0.08, delay: 0.18, ease: "power3.out", overwrite: "auto" }
+          { y: 0, opacity: 1, duration: 0.52, stagger: 0.08, delay: 0.18, ease: "power3.out", overwrite: "auto", clearProps: "transform" }
         );
       } else {
         gsap.fromTo(
           ".risk-banner",
           { y: -10, opacity: 0, scale: 0.98 },
-          { y: 0, opacity: 1, scale: 1, duration: 0.45, ease: "power3.out", overwrite: "auto" }
+          { y: 0, opacity: 1, scale: 1, duration: 0.45, ease: "power3.out", overwrite: "auto", clearProps: "transform" }
         );
         gsap.fromTo(
           ".left-panel .compact-card",
           { x: -16, opacity: 0 },
-          { x: 0, opacity: 1, duration: 0.42, stagger: 0.055, ease: "power2.out", overwrite: "auto" }
+          { x: 0, opacity: 1, duration: 0.42, stagger: 0.055, ease: "power2.out", overwrite: "auto", clearProps: "transform" }
         );
       }
     }, appRootRef);
