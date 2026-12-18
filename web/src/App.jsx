@@ -1228,20 +1228,22 @@ export default function App() {
               {mode === "live" ? (
                 <form className="hero-search-pill" onSubmit={handleHeroQuickSearch}>
                   <div className="hero-pill-field">
+                    <span className="hero-pill-kicker">First Train</span>
                     <input
                       aria-label="Quick Train 1 number"
                       value={train1No}
                       onChange={(e) => setTrain1No(e.target.value)}
-                      placeholder="First train number (e.g. 12424)"
+                      placeholder="e.g. 12424"
                     />
                   </div>
                   <span className="hero-pill-divider" aria-hidden="true" />
                   <div className="hero-pill-field">
+                    <span className="hero-pill-kicker">Connecting Train</span>
                     <input
                       aria-label="Quick Train 2 number"
                       value={train2No}
                       onChange={(e) => setTrain2No(e.target.value)}
-                      placeholder="Connecting train (e.g. 12310)"
+                      placeholder="e.g. 12310"
                     />
                   </div>
                   <button
