@@ -46,6 +46,7 @@ import {
   signUp
 } from "./auth";
 import JourneyMap from "./JourneyMap";
+import HeroViaduct from "./HeroViaduct";
 import {
   computeJourneyGap,
   dedupeUncertaintyReasons,
@@ -102,6 +103,7 @@ export default function App() {
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSavedMsg, setProfileSavedMsg] = useState("");
   const pendingDisplayNameRef = useRef("");
+  const plannerSectionRef = useRef(null);
 
   const [apiOk, setApiOk] = useState(null);
   const [mode, setMode] = useState("live"); // "live" | "demo"
@@ -275,8 +277,9 @@ export default function App() {
     }
   };
 
-  const loadTrain2 = async (tnoOverride) => {
+  const loadTrain2 = async (tnoOverride, interchangeOverride) => {
     const tno = (tnoOverride ?? train2No).trim();
+    const targetInter = interchangeOverride ?? interchangeStn;
     if (!tno) return;
     setLoadingT2(true);
     setError("");
@@ -284,7 +287,7 @@ export default function App() {
       const res = await api.railradarTrain(tno, true);
       setTrain2Data(res);
       const list = res.halts || [];
-      const idx = list.findIndex((h) => h.code === interchangeStn);
+      const idx = list.findIndex((h) => h.code === targetInter);
       if (idx >= 0 && idx < list.length - 1) {
         setDestStn(list[list.length - 1].code);
       } else {
@@ -295,6 +298,43 @@ export default function App() {
       setError(`Train ${tno}: ${err.message}`);
     } finally {
       setLoadingT2(false);
+    }
+  };
+
+  const handleHeroQuickSearch = async (e) => {
+    e.preventDefault();
+    setError("");
+    const t1 = train1No.trim();
+    const t2 = train2No.trim();
+    if (!t1) return;
+    setLoadingT1(true);
+    let chosenInter = interchangeStn;
+    try {
+      const res = await api.railradarTrain(t1, true);
+      setTrain1Data(res);
+      const list = res.halts || [];
+      if (list.length >= 2) {
+        const defaultBoard = list[0].code;
+        const preferred = list.find((h, i) => i > 0 && (h.code === "PRYJ" || h.code === "CNB"));
+        chosenInter = preferred
+          ? preferred.code
+          : list[Math.min(list.length - 1, Math.max(1, Math.floor(list.length / 2)))].code;
+        setBoardingStn(defaultBoard);
+        setInterchangeStn(chosenInter);
+      }
+    } catch (err) {
+      setTrain1Data(null);
+      setError(`Train ${t1}: ${err.message}`);
+      setLoadingT1(false);
+      return;
+    } finally {
+      setLoadingT1(false);
+    }
+    if (t2 && chosenInter) {
+      await loadTrain2(t2, chosenInter);
+    }
+    if (plannerSectionRef.current && typeof plannerSectionRef.current.scrollIntoView === "function") {
+      plannerSectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   };
 
@@ -779,14 +819,21 @@ export default function App() {
   return (
     <div>
       <header className="topbar">
-        <div className="brand">
-          <CloudFog size={28} color="#FF9900" aria-hidden="true" />
-          <div>
-            <h1>Fog Mode</h1>
-            <span>Automatic Two-Train Connection Protection</span>
+        <div className="topbar-left">
+          <div
+            className="brand"
+            onClick={() => {
+              if (!trip) {
+                setMode("live");
+                setError("");
+              }
+            }}
+          >
+            <CloudFog size={24} color="#f22c66" aria-hidden="true" />
+            <div>
+              <h1>FogMode</h1>
+            </div>
           </div>
-        </div>
-        <div className="topbar-right">
           {!trip && (!authConfigured || Boolean(session)) && (
             <div className="mode-switch" role="tablist" aria-label="Tracking Mode">
               <button
@@ -830,12 +877,29 @@ export default function App() {
               )}
             </div>
           )}
+        </div>
+        <div className="topbar-right">
           {apiOk === true && <span className="pill ok">API Connected</span>}
           {apiOk === false && <span className="pill offline">Server Offline</span>}
           {offlineMode && (
             <span className="pill offline">
               <WifiOff size={13} aria-hidden="true" /> Cached {fmtCachedTime(data?.cachedAt)}
             </span>
+          )}
+          {!trip && (
+            <button
+              type="button"
+              className="nav-pill-outline"
+              onClick={() => {
+                setMode(mode === "demo" ? "live" : "demo");
+                setError("");
+                if (plannerSectionRef.current && typeof plannerSectionRef.current.scrollIntoView === "function") {
+                  plannerSectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+                }
+              }}
+            >
+              {mode === "demo" ? "Live Planner" : "Quick Demo"}
+            </button>
           )}
           {session?.email && (
             <>
@@ -1043,7 +1107,100 @@ export default function App() {
           </section>
         </main>
       ) : !trip ? (
-        <main className="container">
+        <>
+          {/* EDITORIAL HERO SECTION (Trainy-inspired) */}
+          <section className="hero-section">
+            <div className="hero-inner">
+              <h2 className="hero-title">
+                {mode === "demo" ? "REPLAY WINTER FOG DISRUPTIONS" : "PROTECT YOUR NEXT TRAIN CONNECTION"}
+              </h2>
+              <p className="hero-subtitle">
+                {mode === "demo"
+                  ? "Simulate live winter fog delays, stale feeds, and proactive missed-connection alerts in 30 seconds."
+                  : "Live Indian Railways delay tracking, winter fog intelligence, and proactive missed-connection alerts."}
+              </p>
+
+              {mode === "live" ? (
+                <form className="hero-search-pill" onSubmit={handleHeroQuickSearch}>
+                  <div className="hero-pill-field">
+                    <input
+                      aria-label="Quick Train 1 number"
+                      value={train1No}
+                      onChange={(e) => setTrain1No(e.target.value)}
+                      placeholder="First train number (e.g. 12424)"
+                    />
+                  </div>
+                  <span className="hero-pill-divider" aria-hidden="true" />
+                  <div className="hero-pill-field">
+                    <input
+                      aria-label="Quick Train 2 number"
+                      value={train2No}
+                      onChange={(e) => setTrain2No(e.target.value)}
+                      placeholder="Connecting train (e.g. 12310)"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="hero-pill-submit"
+                    aria-label="Search train routes"
+                    disabled={loadingT1 || loadingT2}
+                  >
+                    <Search size={18} aria-hidden="true" />
+                  </button>
+                </form>
+              ) : (
+                <div className="hero-search-pill">
+                  <div className="hero-pill-field">
+                    <input
+                      aria-label="Quick demo email"
+                      type="email"
+                      value={demoForm.email}
+                      onChange={(e) => setDemoForm({ ...demoForm, email: e.target.value })}
+                      placeholder="Alert Gmail (optional, e.g. you@gmail.com)"
+                    />
+                  </div>
+                  <span className="hero-pill-divider" aria-hidden="true" />
+                  <div className="hero-pill-field">
+                    <input
+                      readOnly
+                      aria-label="Selected demo scenario"
+                      value={scenarios.find((s) => s.name === demoForm.scenario)?.title || "Winter Fog Patch"}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="hero-pill-submit"
+                    onClick={() => {
+                      if (plannerSectionRef.current && typeof plannerSectionRef.current.scrollIntoView === "function") {
+                        plannerSectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+                      }
+                    }}
+                  >
+                    <FastForward size={17} aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+              <div className="hero-quick-hint">
+                Enter your two train numbers above or customize stations, pace &amp; alerts below
+              </div>
+            </div>
+
+            <HeroViaduct />
+          </section>
+
+          {/* CAPABILITY / PARTNER STRIP */}
+          <div className="partner-strip" aria-label="Powered by railway and cloud services">
+            <div className="partner-strip-inner">
+              <span className="partner-logo"><span className="partner-dot" /> RailRadar Live</span>
+              <span className="partner-logo"><span className="partner-dot" /> Open-Meteo Fog</span>
+              <span className="partner-logo"><span className="partner-dot" /> AWS EventBridge</span>
+              <span className="partner-logo"><span className="partner-dot" /> Amazon SNS</span>
+              <span className="partner-logo"><span className="partner-dot" /> IRCTC Retiring Rooms</span>
+              <span className="partner-logo"><span className="partner-dot" /> OpenRailwayMap</span>
+            </div>
+          </div>
+
+          <main className="container" ref={plannerSectionRef}>
           {error && (
             <div className="error-box" role="alert">
               {error}
@@ -1636,6 +1793,7 @@ export default function App() {
             </section>
           )}
         </main>
+        </>
       ) : (
         /* ===== 30% LEFT TEXTUAL INFO | 70% RIGHT INTERACTIVE LIVE RAILWAY MAP ===== */
         <div className="split-dashboard">
