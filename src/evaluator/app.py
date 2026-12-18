@@ -1453,6 +1453,21 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
     effective_state = alert_eval_state if is_multi_leg else state
     effective_p_rounded = _round_opt(alert_eval_p, 4) if is_multi_leg else score_rounded
     effective_disruption = alert_disruption if is_multi_leg else assessment.disruption_reason
+    prev_alert_count = int(t.get("alertCount") or 0)
+    try:
+        max_alerts_per_trip = max(1, int(os.environ.get("MAX_ALERTS_PER_TRIP", "6")))
+    except ValueError:
+        max_alerts_per_trip = 6
+    if alert and prev_alert_count >= max_alerts_per_trip:
+        is_high_priority_override = (
+            effective_state in ("CRITICAL", "DISRUPTED")
+            or why in ("all clear", "status verified - all clear")
+            or why.startswith("platform changed:")
+        )
+        if not is_high_priority_override:
+            alert = False
+            why = ""
+    new_alert_count = prev_alert_count + 1 if alert else prev_alert_count
     alert_event_id = f"{trip_id}#{effective_state}#{new_ver}"
     alert_render_state = effective_state
     if alert:
@@ -1498,6 +1513,8 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
                 "lastAlertWhy": why,
                 "lastAlertDisruptionReason": effective_disruption if effective_state == "DISRUPTED" else None,
                 "lastAlertEventId": alert_event_id,
+                "alertCount": new_alert_count,
+                "maxAlertsPerTrip": max_alerts_per_trip,
             }
         )
 
@@ -1813,6 +1830,8 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
             weather_warning=r_wwarn,
             weather_is_partial=r_wpart,
             platform_changes=new_platform_changes if new_platform_changes else None,
+            alert_number=new_alert_count,
+            max_alerts=max_alerts_per_trip,
         )
         # Reconcile FilterPolicy for subscriptions that were PendingConfirmation when this trip was created.
         sub_email = str(t.get("email") or "").strip()

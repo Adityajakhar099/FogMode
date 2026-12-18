@@ -320,10 +320,12 @@ body {
 
 .hero-art-wrap {
   width: 100%;
-  margin-top: -34px;
+  margin-top: -42px;
   line-height: 0;
   position: relative;
   z-index: 1;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 100%);
 }
 
 .hero-art-svg {
@@ -1779,6 +1781,16 @@ details.diag-box summary {
 }
 
 /* ===== SMOOTH GPU SVG DAY/NIGHT LAYERS & THEME TRANSITIONS ===== */
+.hero-day-fade {
+  opacity: 1;
+  transition: opacity 1.35s ease;
+  will-change: opacity;
+}
+
+.night-scene .hero-day-fade {
+  opacity: 0;
+}
+
 .hero-night-fade {
   opacity: 0;
   transition: opacity 1.35s ease;
@@ -2610,5 +2622,435 @@ body.dark-theme {
 
   .kv-list {
     grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
+   EDITORIAL LIVE DASHBOARD REDESIGN + DARK/LIGHT MAP OVERLAY CONTRAST FIXES
+   ========================================================================== */
+
+.dash-risk-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 18px;
+  padding: 16px 16px 14px;
+  margin-bottom: 12px;
+  background: linear-gradient(150deg, #ffffff 0%, #f6f4fd 100%);
+  color: var(--text);
+  border: 1px solid #e3dff5;
+  box-shadow: 0 12px 30px rgba(40, 45, 117, 0.08);
+  display: block;
+}
+
+.dash-risk-hero::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background: linear-gradient(90deg, var(--indigo), var(--accent));
+}
+
+.dash-risk-SAFE::before { background: linear-gradient(90deg, #16a34a, #4ade80); }
+.dash-risk-WATCH::before { background: linear-gradient(90deg, #d97706, #fbbf24); }
+.dash-risk-AT_RISK::before { background: linear-gradient(90deg, #ea580c, #fb923c); }
+.dash-risk-CRITICAL::before { background: linear-gradient(90deg, #be123c, #f22c66); }
+.dash-risk-DISRUPTED::before { background: linear-gradient(90deg, #991b1b, #ef4444); }
+
+.dash-viaduct-bg {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -2px;
+  width: 100%;
+  height: 68px;
+  color: #282d75;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dash-risk-inner {
+  position: relative;
+  z-index: 1;
+}
+
+.dash-risk-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.dash-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: #edeaf9;
+  color: #282d75;
+}
+
+.dash-state-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.dash-pill-SAFE { background: #dcfce7; color: #166534; }
+.dash-pill-WATCH { background: #fef3c7; color: #b45309; }
+.dash-pill-AT_RISK { background: #ffedd5; color: #c2410c; }
+.dash-pill-CRITICAL { background: #ffe4ec; color: #be123c; }
+.dash-pill-DISRUPTED { background: #fee2e2; color: #991b1b; }
+
+.dash-risk-main {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  margin-bottom: 12px;
+}
+
+.dash-gauge-wrap {
+  position: relative;
+  width: 82px;
+  height: 82px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  filter: drop-shadow(0 6px 14px var(--gauge-glow, rgba(40, 45, 117, 0.2)));
+}
+
+.dash-gauge-svg {
+  width: 82px;
+  height: 82px;
+}
+
+.dash-gauge-track {
+  stroke: #e6e3f5;
+}
+
+.dash-gauge-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.dash-gauge-val {
+  color: var(--navy);
+  font-weight: 800;
+  line-height: 1.05;
+}
+
+.dash-gauge-sub {
+  font-size: 0.58rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.dash-risk-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.dash-verdict-line {
+  font-size: 0.94rem;
+  font-weight: 800;
+  color: var(--navy);
+  line-height: 1.25;
+}
+
+.dash-score-meta {
+  font-size: 0.71rem;
+  color: var(--muted);
+  margin-top: 3px;
+  line-height: 1.32;
+}
+
+.dash-summary-text {
+  font-size: 0.77rem;
+  color: var(--text);
+  margin-top: 4px;
+  line-height: 1.38;
+}
+
+/* Visual Mini Route Timeline Strip */
+.dash-route-strip {
+  display: grid;
+  grid-template-columns: auto 1fr auto 1fr auto;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid #e4e0f5;
+  margin-bottom: 8px;
+}
+
+.dash-route-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.dash-route-node.node-inter {
+  padding: 3px 8px;
+  border-radius: 9px;
+  background: #fff3f7;
+  border: 1px solid rgba(242, 44, 102, 0.28);
+}
+
+.dash-node-code {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--navy);
+  line-height: 1.1;
+}
+
+.dash-node-sub {
+  font-size: 0.63rem;
+  color: var(--muted);
+  white-space: nowrap;
+  margin-top: 2px;
+}
+
+.dash-route-rail {
+  height: 3px;
+  border-radius: 999px;
+  position: relative;
+  min-width: 18px;
+}
+
+.dash-route-rail.rail-t1 {
+  background: linear-gradient(90deg, #3b82f6, #6366f1);
+}
+
+.dash-route-rail.rail-t2 {
+  background: repeating-linear-gradient(90deg, #f22c66 0 6px, transparent 6px 10px);
+}
+
+.dash-rail-dot {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid var(--accent);
+}
+
+.dash-note-bar {
+  font-size: 0.73rem;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: #f3f1fc;
+  border: 1px solid #dfdcf2;
+  color: var(--navy);
+  margin-bottom: 6px;
+}
+
+.dash-source-foot {
+  font-size: 0.69rem;
+  color: var(--muted);
+  margin-top: 4px;
+}
+
+.dash-risk-actions {
+  margin-top: 10px;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Color-accented Train 1 & Train 2 cards */
+.dash-train-card {
+  border-left: 4px solid #3b82f6;
+}
+
+.dash-train-card.dash-train-2 {
+  border-left-color: var(--accent);
+}
+
+/* Alert Budget Progress Bar */
+.alert-budget-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: #ece9f8;
+  overflow: hidden;
+  margin: 6px 0 9px;
+}
+
+.alert-budget-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--indigo), var(--accent));
+  transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ===== FIXED HIGH-CONTRAST MAP OVERLAYS (BOTH LIGHT & DARK MODE!) ===== */
+.fm-pulse-tag {
+  background: #1e235c !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.map-outcome-hud {
+  background: rgba(255, 255, 255, 0.95);
+  border: 1px solid #e2dff4;
+  border-left-width: 5px;
+  backdrop-filter: blur(10px);
+}
+
+.hud-badge {
+  background: #282d75;
+  color: #ffffff;
+}
+
+/* Dark Mode Dashboard & Map Overlay Overrides (100% crisp contrast, zero white-on-white!) */
+[data-theme="dark"] .dash-risk-hero {
+  background: linear-gradient(155deg, #171e4c 0%, #11163b 100%);
+  border-color: #2f3878;
+  box-shadow: 0 16px 36px rgba(4, 6, 26, 0.48);
+}
+
+[data-theme="dark"] .dash-viaduct-bg {
+  color: #8a96f5;
+}
+
+[data-theme="dark"] .dash-gauge-track {
+  stroke: #2a336e;
+}
+
+[data-theme="dark"] .dash-state-pill {
+  background: #232b66;
+  color: #e6e8ff;
+}
+
+[data-theme="dark"] .dash-pill-SAFE { background: rgba(34, 197, 94, 0.22); color: #86efac; }
+[data-theme="dark"] .dash-pill-WATCH { background: rgba(245, 158, 11, 0.22); color: #fde68a; }
+[data-theme="dark"] .dash-pill-AT_RISK { background: rgba(249, 115, 22, 0.24); color: #fdba74; }
+[data-theme="dark"] .dash-pill-CRITICAL { background: rgba(242, 44, 102, 0.26); color: #fda4af; }
+[data-theme="dark"] .dash-pill-DISRUPTED { background: rgba(239, 68, 68, 0.26); color: #fca5a5; }
+
+[data-theme="dark"] .dash-route-strip {
+  background: rgba(12, 16, 43, 0.72);
+  border-color: #2d3673;
+}
+
+[data-theme="dark"] .dash-route-node.node-inter {
+  background: rgba(242, 44, 102, 0.16);
+  border-color: rgba(242, 44, 102, 0.45);
+}
+
+[data-theme="dark"] .dash-note-bar {
+  background: rgba(138, 150, 245, 0.12);
+  border-color: rgba(138, 150, 245, 0.28);
+  color: #e2e5ff;
+}
+
+[data-theme="dark"] .alert-budget-track {
+  background: #232a5e;
+}
+
+/* Fix EVERY Dark Mode Map Overlay (HUD, Legend, Demo Controls, Buttons) */
+[data-theme="dark"] .map-outcome-hud {
+  background: rgba(18, 23, 60, 0.94);
+  border-color: #343e82;
+  color: #f1f2ff;
+  box-shadow: 0 12px 30px rgba(4, 6, 24, 0.55);
+}
+
+[data-theme="dark"] .hud-safe { background: rgba(16, 38, 42, 0.95); }
+[data-theme="dark"] .hud-warn { background: rgba(44, 31, 20, 0.95); }
+[data-theme="dark"] .hud-danger { background: rgba(52, 18, 34, 0.95); }
+
+[data-theme="dark"] .hud-badge {
+  background: #3b469c;
+  color: #ffffff;
+}
+
+[data-theme="dark"] .hud-safe .hud-badge { background: #16a34a; color: #ffffff; }
+[data-theme="dark"] .hud-warn .hud-badge { background: #d97706; color: #ffffff; }
+[data-theme="dark"] .hud-danger .hud-badge { background: #f22c66; color: #ffffff; }
+
+[data-theme="dark"] .hud-headline { color: #ffffff; }
+[data-theme="dark"] .hud-detail { color: #c7cdf2; }
+[data-theme="dark"] .hud-meta { color: #e8ebff; }
+[data-theme="dark"] .hud-first { color: #a5b4fc; }
+[data-theme="dark"] .hud-clock { color: #c7cdf2; }
+
+[data-theme="dark"] .map-legend {
+  background: rgba(18, 23, 60, 0.94);
+  border-color: #343e82;
+  color: #eef0ff;
+  box-shadow: 0 8px 24px rgba(4, 6, 24, 0.45);
+}
+
+[data-theme="dark"] .map-demo-overlay {
+  background: rgba(18, 23, 60, 0.95);
+  border-color: rgba(242, 44, 102, 0.55);
+  color: #f1f2ff;
+  box-shadow: 0 10px 26px rgba(4, 6, 24, 0.52);
+}
+
+[data-theme="dark"] .map-demo-overlay strong,
+[data-theme="dark"] .map-demo-overlay span {
+  color: #f1f2ff;
+}
+
+[data-theme="dark"] .map-btn {
+  background: rgba(20, 26, 68, 0.94);
+  color: #eef0ff;
+  border-color: #37428a;
+}
+
+[data-theme="dark"] .map-btn:hover {
+  background: #273078;
+  border-color: var(--accent);
+}
+
+[data-theme="dark"] .map-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+
+/* Responsive Dashboard Polish on Tablet & Mobile */
+@media (max-width: 680px) {
+  .dash-risk-main {
+    gap: 10px;
+  }
+
+  .dash-gauge-wrap,
+  .dash-gauge-svg {
+    width: 72px;
+    height: 72px;
+  }
+
+  .dash-route-strip {
+    padding: 7px 6px;
+    gap: 4px;
+  }
+
+  .dash-node-sub {
+    font-size: 0.58rem;
   }
 }

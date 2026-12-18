@@ -51,6 +51,7 @@ import {
 import JourneyMap from "./JourneyMap";
 import HeroViaduct from "./HeroViaduct";
 import ThemeLoader from "./ThemeLoader";
+import { MiniViaductBackdrop, RiskRingGauge } from "./RiskGaugeArt";
 import {
   classifyDataFreshness,
   computeJourneyGap,
@@ -2013,7 +2014,7 @@ export default function App() {
               </div>
             )}
 
-            {/* COMPACT HERO RISK CARD */}
+            {/* EDITORIAL HERO RISK CARD WITH GSAP RADIAL GAUGE & MINI VIADUCT ART */}
             {(() => {
               const rawScore = activeTrip.riskScore ?? activeTrip.lastP;
               const isDisrupted = activeTrip.state === "DISRUPTED";
@@ -2022,36 +2023,85 @@ export default function App() {
                 Array.isArray(activeTrip.riskScoreRange) && activeTrip.riskScoreRange.length === 2
                   ? `${Math.round(Number(activeTrip.riskScoreRange[0]) * 100)}–${Math.round(Number(activeTrip.riskScoreRange[1]) * 100)}%`
                   : null;
+              const gapNum = Math.round(Number(activeTrip.gapMin || 0));
+              const mctNum = Math.round(Number(activeTrip.mctMin || 0));
+              const mu1Num = activeTrip.mu != null && Number.isFinite(Number(activeTrip.mu)) ? Math.round(Number(activeTrip.mu)) : null;
+              const mu2Num = activeTrip.muConn != null && Number.isFinite(Number(activeTrip.muConn)) ? Math.round(Number(activeTrip.muConn)) : 0;
+              const spareEst = mu1Num !== null ? gapNum + mu2Num - mu1Num - mctNum : gapNum - mctNum;
+              const verdictText = isDisrupted
+                ? "Journey Disrupted — Check Alternatives"
+                : activeTrip.state === "CRITICAL" || spareEst < 0
+                  ? `Likely to Miss (${spareEst < 0 ? `${Math.abs(spareEst)}m short` : "high risk"})`
+                  : activeTrip.state === "AT_RISK"
+                    ? `Connection at Risk (${spareEst >= 0 ? `~${spareEst}m margin` : `${Math.abs(spareEst)}m short`})`
+                    : activeTrip.state === "WATCH"
+                      ? `Catchable · Tight (~+${Math.max(0, spareEst)}m spare)`
+                      : activeTrip.state === "SAFE"
+                        ? `Connection Safe (~+${Math.max(0, spareEst)}m spare)`
+                        : "Verifying Live Train Status";
               return (
-                <div className={`risk-banner risk-${activeTrip.state || "UNKNOWN"}`} role="status" aria-live="polite" style={{ padding: "14px 16px", marginBottom: 12 }}>
-                  <div style={{ width: "100%" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <span className="risk-state">{stateMeta?.label || activeTrip.state}</span>
+                <div
+                  className={`risk-banner dash-risk-hero dash-risk-${activeTrip.state || "UNKNOWN"}`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <MiniViaductBackdrop />
+                  <div className="dash-risk-inner">
+                    <div className="dash-risk-top">
+                      <span className={`dash-state-pill dash-pill-${activeTrip.state || "UNKNOWN"}`}>
+                        <span className="dash-state-dot" aria-hidden="true" />
+                        <span className="risk-state">{stateMeta?.label || activeTrip.state}</span>
+                      </span>
                       <span className={`badge ${freshness.tone}`} data-testid="data-freshness-badge">
                         {isSim ? "Demo — not live" : freshness.label}
                       </span>
                     </div>
-                    <div style={{ display: "flex", alignItems: "baseline", gap: 10, margin: "4px 0", flexWrap: "wrap" }}>
-                      <span className="risk-pct" style={{ fontSize: isDisrupted ? "1.6rem" : "2.2rem", margin: 0 }}>
-                        {isDisrupted
-                          ? "DISRUPTED"
-                          : rawScore !== null && rawScore !== undefined
-                            ? `${Math.round(Number(rawScore) * 100)}%`
-                            : "N/A"}
-                      </span>
-                      <span style={{ fontSize: "0.78rem", opacity: 0.94 }}>
-                        {isDisrupted
-                          ? formatDisruptionReason(activeTrip.disruptionReason)
-                          : rawScore !== null && rawScore !== undefined
-                            ? `uncalibrated risk score (not a calibrated probability)${scoreRange ? ` · range ${scoreRange}` : ""}`
-                            : "risk score unavailable"}
-                      </span>
+
+                    <div className="dash-risk-main">
+                      <RiskRingGauge
+                        state={activeTrip.state || "UNKNOWN"}
+                        score={rawScore}
+                        isDisrupted={isDisrupted}
+                      />
+                      <div className="dash-risk-copy">
+                        <div className="dash-verdict-line">{verdictText}</div>
+                        <div className="dash-score-meta">
+                          {isDisrupted
+                            ? formatDisruptionReason(activeTrip.disruptionReason)
+                            : rawScore !== null && rawScore !== undefined
+                              ? `uncalibrated risk score (not a calibrated probability)${scoreRange ? ` · range ${scoreRange}` : ""}`
+                              : "risk score unavailable"}
+                        </div>
+                        <div className="dash-summary-text">
+                          {stateMeta?.summary || "Monitoring your connection automatically."}
+                        </div>
+                      </div>
                     </div>
-                    <div style={{ fontSize: "0.82rem", opacity: 0.95 }}>
-                      {stateMeta?.summary || "Monitoring your connection automatically."}
+
+                    {/* Visual Route Transfer Strip */}
+                    <div className="dash-route-strip">
+                      <div className="dash-route-node">
+                        <span className="dash-node-code">{activeTrip.leg1?.boardingStn || activeTrip.leg1?.origin || "T1"}</span>
+                        <span className="dash-node-sub">Train {activeTrip.leg1?.train}</span>
+                      </div>
+                      <div className="dash-route-rail rail-t1" aria-hidden="true">
+                        <span className="dash-rail-dot" />
+                      </div>
+                      <div className="dash-route-node node-inter">
+                        <span className="dash-node-code">{activeTrip.transferStn}</span>
+                        <span className="dash-node-sub">Gap {gapNum}m · ~{mctNum}m walk</span>
+                      </div>
+                      <div className="dash-route-rail rail-t2" aria-hidden="true">
+                        <span className="dash-rail-dot" />
+                      </div>
+                      <div className="dash-route-node">
+                        <span className="dash-node-code">{activeTrip.destStn || "DEST"}</span>
+                        <span className="dash-node-sub">Train {activeTrip.leg2?.train}</span>
+                      </div>
                     </div>
+
                     {activeTrip.conditionalOnLeg2Schedule && !isDisrupted && (
-                      <div style={{ fontSize: "0.76rem", opacity: 0.92, marginTop: 4 }}>
+                      <div className="dash-note-bar">
                         Note: Connecting train status is unavailable — assumes scheduled departure.
                       </div>
                     )}
@@ -2061,23 +2111,18 @@ export default function App() {
                         <span>{activeTransfer.priorTransferReason}</span>
                       </div>
                     )}
-                    <div style={{ fontSize: "0.78rem", opacity: 0.9, marginTop: 6 }}>
-                      <strong>
-                        {activeTrip.leg1?.boardingStn ? `${activeTrip.leg1.boardingStn} → ` : ""}
-                        {activeTrip.transferStn} → {activeTrip.destStn}
-                      </strong>{" "}
-                      · Gap {Math.round(Number(activeTrip.gapMin || 0))}m · Transfer ~{Math.round(Number(activeTrip.mctMin || 0))}m
-                    </div>
-                    <div style={{ fontSize: "0.72rem", opacity: 0.88, marginTop: 3 }}>
+
+                    <div className="dash-source-foot">
                       Source: {freshness.providerLabel} ({freshness.code})
                       {freshness.lastUpdated ? ` · Updated ${freshness.lastUpdated}` : ""}
                       {activeTrip.staleMin != null ? ` · ${fmtMinutes(activeTrip.staleMin, "min old")}` : ""}
                       {freshness.code === "UNAVAILABLE" ? " · Live status cannot currently be verified" : ""}
                     </div>
-                    <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
+
+                    <div className="dash-risk-actions">
                       <button
                         type="button"
-                        className="btn btn-outline btn-sm"
+                        className="btn btn-primary btn-sm"
                         onClick={handleTick}
                         disabled={ticking || trip.status === "ENDED"}
                       >
@@ -2094,7 +2139,7 @@ export default function App() {
 
             {/* TRAIN 1 CARD (click to focus map on live Train 1) */}
             <div
-              className="compact-card clickable-card"
+              className="compact-card clickable-card dash-train-card dash-train-1"
               role="button"
               tabIndex={0}
               onClick={() => focusMap("t1")}
@@ -2108,7 +2153,7 @@ export default function App() {
             >
               <h3>
                 <span>
-                  <Train size={15} color="#0B57D0" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  <Train size={15} color="#3b82f6" style={{ verticalAlign: "-2px", marginRight: 5 }} />
                   Train {safeTransferIdx + 1} · {activeTrip.leg1?.train}
                 </span>
                 <span className="badge">{trip.effectiveFog || trip.fog} fog</span>
@@ -2193,7 +2238,7 @@ export default function App() {
 
             {/* TRAIN 2 CARD (click to focus map on live Train 2) */}
             <div
-              className="compact-card clickable-card"
+              className="compact-card clickable-card dash-train-card dash-train-2"
               role="button"
               tabIndex={0}
               onClick={() => focusMap("t2")}
@@ -2207,7 +2252,7 @@ export default function App() {
             >
               <h3>
                 <span>
-                  <Train size={15} color="#D97706" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  <Train size={15} color="#f22c66" style={{ verticalAlign: "-2px", marginRight: 5 }} />
                   Train {safeTransferIdx + 2} · {activeTrip.leg2?.train}
                 </span>
                 <span className="badge">{trip.effectiveFogLeg2 || trip.effectiveFog || trip.fog} fog</span>
@@ -2572,14 +2617,28 @@ export default function App() {
               )}
             </div>
 
-            {/* ALERTS */}
+            {/* ALERTS WITH NOTIFICATION BUDGET COUNTER */}
             <div className="compact-card">
               <h3>
                 <span>
-                  <Bell size={14} color="#FF9900" aria-hidden="true" style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                  <Bell size={14} color="#f22c66" aria-hidden="true" style={{ verticalAlign: "-2px", marginRight: 5 }} />
                   SNS Alerts Sent ({alerts.length})
                 </span>
+                <span className="badge">
+                  Budget: {trip.alertCount ?? alerts.length} / {trip.maxAlertsPerTrip || 6}
+                </span>
               </h3>
+              <div className="alert-budget-track" aria-hidden="true">
+                <div
+                  className="alert-budget-fill"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round(((trip.alertCount ?? alerts.length) / (trip.maxAlertsPerTrip || 6)) * 100)
+                    )}%`
+                  }}
+                />
+              </div>
               {alerts.length > 0 ? (
                 alerts.map((a, idx) => (
                   <div key={idx} className="alert-item" style={{ padding: "7px 9px" }}>

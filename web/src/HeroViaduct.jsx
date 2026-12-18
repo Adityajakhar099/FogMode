@@ -174,14 +174,14 @@ export default function HeroViaduct({ isDark = false }) {
           {/* Sky & horizon atmospheric glows */}
           <linearGradient id="fmSkyDay" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor="#faf9fe" stopOpacity="0" />
-            <stop offset="55%" stopColor="#f3effd" />
-            <stop offset="100%" stopColor="#fae8f2" />
+            <stop offset="45%" stopColor="#f3effd" stopOpacity="0.85" />
+            <stop offset="100%" stopColor="#fae8f2" stopOpacity="1" />
           </linearGradient>
           <linearGradient id="fmSkyNight" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#0f1333" stopOpacity="0" />
-            <stop offset="50%" stopColor="#171d4d" />
-            <stop offset="85%" stopColor="#262b6d" />
-            <stop offset="100%" stopColor="#3c2a6d" />
+            <stop offset="0%" stopColor="#12173d" stopOpacity="0" />
+            <stop offset="45%" stopColor="#191f52" stopOpacity="0.85" />
+            <stop offset="82%" stopColor="#262b6d" stopOpacity="1" />
+            <stop offset="100%" stopColor="#3c2a6d" stopOpacity="1" />
           </linearGradient>
           <radialGradient id="fmHorizonGlowDay" cx="73%" cy="62%" r="42%">
             <stop offset="0%" stopColor="#ffb3cb" stopOpacity="0.42" />
@@ -303,9 +303,9 @@ export default function HeroViaduct({ isDark = false }) {
           </linearGradient>
         </defs>
 
-        {/* Crossfading Atmospheric Sky */}
-        <rect width="1440" height="400" fill="url(#fmSkyDay)" />
-        <rect width="1440" height="400" fill="url(#fmHorizonGlowDay)" />
+        {/* Crossfading Atmospheric Sky (day fades out completely in dark mode — zero seam!) */}
+        <rect width="1440" height="400" fill="url(#fmSkyDay)" className="hero-day-fade" />
+        <rect width="1440" height="400" fill="url(#fmHorizonGlowDay)" className="hero-day-fade" />
         <rect width="1440" height="400" fill="url(#fmSkyNight)" className="hero-night-fade" />
         <rect width="1440" height="400" fill="url(#fmHorizonGlowNight)" className="hero-night-fade" />
 

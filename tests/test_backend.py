@@ -297,3 +297,43 @@ def test_tripapi_initializes_unknown_and_missing_honestly(monkeypatch):
     # _lookup_options safely returns [] when mu is None or leg 1 is disrupted
     assert api_mod._lookup_options(created) == []
 
+
+def test_formal_gmail_alert_structure_and_notification_counter():
+    trip = {
+        "leg1": {"train": "12424", "boardingStn": "NDLS", "schedArr": "14:00", "date": "2026-12-19"},
+        "leg2": {"train": "12418", "schedDep": "14:45"},
+        "transferStn": "CNB",
+        "destStn": "PRYJ",
+        "gapMin": 45,
+        "mctMin": 20,
+        "fog": "dense",
+        "effectiveFog": "dense",
+        "historicalContext": {
+            "leg1": {"available": True, "matchLevel": "route_stop", "count": 42, "medianMin": 18.0, "p90Min": 55.0}
+        },
+    }
+    opts = next_services_from_csv("CNB", eta_min_of_day=880, mct_min=20, k=3)
+    subj, body = render_alert(
+        trip,
+        "CRITICAL",
+        0.88,
+        "escalated to CRITICAL",
+        42.0,
+        4.0,
+        opts,
+        mu_conn=5.0,
+        visibility_m=150,
+        alert_number=2,
+        max_alerts=6,
+    )
+    assert "88%" in subj
+    assert "Dear Passenger," in body
+    assert "Notification #2 of 6" in body
+    assert "1. CONNECTION RISK VERDICT" in body
+    assert "2. JOURNEY & TRAIN DELAY SUMMARY" in body
+    assert "3. ROUTE FOG & VISIBILITY INTELLIGENCE" in body
+    assert "4. RECOMMENDED ACTION & BACKUP CONNECTING TRAINS" in body
+    assert "Journey Date: 2026-12-19" in body
+    assert "Regards," in body
+
+
