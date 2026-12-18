@@ -977,9 +977,27 @@ def _create_trip(
     return _resp(201, {"tripId": trip_id, "subscriptionStatus": sub_status, "initial": first_eval})
 
 
+def _is_trip_active_in_db(tid: str) -> bool:
+    """Check whether a tripId currently exists and is ACTIVE in TripsTable (fail-open on DB errors)."""
+    try:
+        item = TRIPS.get_item(Key={"tripId": tid}).get("Item")
+    except Exception:
+        return True
+    if not item:
+        return False
+    return str(item.get("status", "")).upper() == "ACTIVE"
+
+
 def _ensure_email_subscription(email: str, trip_id: str) -> str:
     """Subscribe email or append trip_id to an existing confirmed email subscription's FilterPolicy."""
-    return ensure_email_subscription(sns, ALERT_TOPIC_ARN, email, trip_id, _max_sns_trips_per_email())
+    return ensure_email_subscription(
+        sns,
+        ALERT_TOPIC_ARN,
+        email,
+        trip_id,
+        _max_sns_trips_per_email(),
+        is_active_fn=_is_trip_active_in_db,
+    )
 
 
 def _invoke_evaluator(trip_id: str, trigger: str = "scheduled") -> Dict[str, Any]:

@@ -11,7 +11,7 @@ match lists:
 from __future__ import annotations
 
 import json
-from typing import Any, List
+from typing import Any, Callable, List, Optional
 
 from botocore.exceptions import ClientError
 
@@ -35,11 +35,18 @@ def ensure_email_subscription(
     email: str,
     trip_id: str,
     max_trips: int,
+    is_active_fn: Optional[Callable[[str], bool]] = None,
 ) -> str:
-    """Subscribe `email` or append `trip_id` to an existing confirmed subscription's FilterPolicy."""
+    """Subscribe `email` or append `trip_id` to an existing confirmed subscription's FilterPolicy.
+
+    If `max_trips` is reached and `is_active_fn` is provided, stale/ended trip IDs
+    are pruned from the FilterPolicy first so old journeys never silently block
+    alerts for new trips.
+    """
     target = str(email or "").strip().lower()
     if not target:
         return "none"
+    cap = max(1, int(max_trips))
     try:
         paginator = sns_client.get_paginator("list_subscriptions_by_topic")
         for page in paginator.paginate(TopicArn=topic_arn):
@@ -50,7 +57,9 @@ def ensure_email_subscription(
                         attrs = sns_client.get_subscription_attributes(SubscriptionArn=arn).get("Attributes", {})
                         ids = _parse_filter_ids(attrs.get("FilterPolicy"))
                         if trip_id not in ids:
-                            if len(ids) >= max(1, int(max_trips)):
+                            if len(ids) >= cap and is_active_fn is not None:
+                                ids = [tid for tid in ids if is_active_fn(tid)]
+                            if len(ids) >= cap:
                                 return "limit_reached"
                             ids = ids + [trip_id]
                             sns_client.set_subscription_attributes(

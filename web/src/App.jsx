@@ -1654,6 +1654,13 @@ export default function App() {
                 </span>
               </div>
             )}
+            {(subStatus === "limit_reached" || subStatus === "error") && (
+              <div className="error-box" role="alert" style={{ fontSize: "0.8rem", marginBottom: 10 }}>
+                {subStatus === "limit_reached"
+                  ? "Email alert cap reached (5 active journeys). End an older active journey to receive Gmail alerts for this one."
+                  : "Could not attach email alerts via AWS SNS right now. Risk updates will still appear live on this dashboard."}
+              </div>
+            )}
 
             {isMultiLeg && (
               <div className="compact-card" style={{ padding: "10px 12px" }}>
