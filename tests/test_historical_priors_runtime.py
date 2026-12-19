@@ -165,3 +165,24 @@ def test_recommendation_fields_why_recommended_and_estimated_arrival():
     assert "Direct to PRYJ" in opt["whyRecommended"]
     assert "live status verified" in opt["whyRecommended"]
     assert opt["estimatedArrLabel"] == "18:55"
+
+
+def test_v4_connection_model_artifact_loads_and_scores():
+    from common import connection_model as cm
+
+    cm.clear_cache()
+    summary = cm.get_model_summary()
+    assert summary["available"] is True
+    assert summary["schemaVersion"] == "4.0"
+    assert summary["isCalibratedForLiveFogTelemetry"] is False
+    b = summary["untouchedTestBenchmarks"]["bothLive_approach45m_F1opt"]
+    assert b["f1"] >= 89.0 and b["accuracy"] >= 97.5 and b["rocAuc"] >= 0.99
+
+    model = cm.load_connection_model()
+    n_feat = len(model["logregWeights"])
+    res = cm.score_feature_vector([0.0] * n_feat)
+    assert res["available"] is True
+    assert 0.0 <= res["offlineCalibratedProb"] <= 1.0
+    det = cm.score_feature_vector([0.0] * n_feat, train2_already_departed=True)
+    assert det["offlineCalibratedProb"] >= 0.999
+
