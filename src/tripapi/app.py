@@ -938,6 +938,8 @@ def _create_trip(
         "overallRiskScore": None,
         "overallRiskKind": "worst_transfer_heuristic",
         "alertedState": "UNKNOWN",
+        "alertCount": 0,
+        "maxAlertsPerTrip": _env_int("MAX_ALERTS_PER_TRIP", 6),
         "lastP": None,
         "riskScore": None,
         "riskScoreRange": None,

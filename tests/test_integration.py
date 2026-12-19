@@ -121,6 +121,24 @@ class FakeDynamoTable:
                         {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Version mismatch"}},
                         "UpdateItem",
                     )
+            if ConditionExpression == "#version = :expected AND (attribute_not_exists(#alertCount) OR #alertCount < :max_alerts)":
+                expected = ExpressionAttributeValues[":expected"]
+                max_alerts = ExpressionAttributeValues[":max_alerts"]
+                cur_cnt = cur.get("alertCount")
+                if cur.get("version") != expected or (cur_cnt is not None and not (cur_cnt < max_alerts)):
+                    raise ClientError(
+                        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Version mismatch or alert cap reached"}},
+                        "UpdateItem",
+                    )
+            if ConditionExpression == "#lastAlertEventId = :claimed_evt AND #alertCount = :claimed_cnt":
+                if (
+                    cur.get("lastAlertEventId") != ExpressionAttributeValues[":claimed_evt"]
+                    or cur.get("alertCount") != ExpressionAttributeValues[":claimed_cnt"]
+                ):
+                    raise ClientError(
+                        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "Claim mismatch"}},
+                        "UpdateItem",
+                    )
             if ConditionExpression == "attribute_not_exists(#c) OR #c < :limit":
                 attr_c = ExpressionAttributeNames["#c"]
                 limit = ExpressionAttributeValues[":limit"]

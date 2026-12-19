@@ -327,13 +327,20 @@ def test_formal_gmail_alert_structure_and_notification_counter():
         max_alerts=6,
     )
     assert "88%" in subj
-    assert "Dear Passenger," in body
-    assert "Notification #2 of 6" in body
-    assert "1. CONNECTION RISK VERDICT" in body
-    assert "2. JOURNEY & TRAIN DELAY SUMMARY" in body
-    assert "3. ROUTE FOG & VISIBILITY INTELLIGENCE" in body
-    assert "4. RECOMMENDED ACTION & BACKUP CONNECTING TRAINS" in body
+    assert "FOGMODE" in body
+    assert "Railway Connection Protection Advisory" in body
+    assert "Notification 2 of 6 | Interchange: CNB" in body
+    assert "JOURNEY OVERVIEW" in body
+    assert "CONNECTION RISK ASSESSMENT" in body
+    assert "TRAIN STATUS" in body
+    assert "TRANSFER ANALYSIS" in body
+    assert "RECOMMENDED ACTION" in body
+    assert "IMPORTANT INFORMATION" in body
     assert "Journey Date: 2026-12-19" in body
-    assert "Regards," in body
+    assert "estimated arrival ~14:42" in body
+    assert "uncalibrated heuristic risk indicator, not a verified probability" in body
+    assert "High probability" not in body
+    assert "====" not in body
+    assert "----" not in body
 
 

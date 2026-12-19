@@ -1453,24 +1453,71 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
     effective_state = alert_eval_state if is_multi_leg else state
     effective_p_rounded = _round_opt(alert_eval_p, 4) if is_multi_leg else score_rounded
     effective_disruption = alert_disruption if is_multi_leg else assessment.disruption_reason
-    prev_alert_count = int(t.get("alertCount") or 0)
+    prev_alert_count = max(0, int(t.get("alertCount") or 0))
     try:
         max_alerts_per_trip = max(1, int(os.environ.get("MAX_ALERTS_PER_TRIP", "6")))
     except ValueError:
         max_alerts_per_trip = 6
-    if alert and prev_alert_count >= max_alerts_per_trip:
-        is_high_priority_override = (
-            effective_state in ("CRITICAL", "DISRUPTED")
-            or why in ("all clear", "status verified - all clear")
-            or why.startswith("platform changed:")
+
+    delivery_event_id = str(event.get("id") or event.get("deliveryId") or "").strip()
+    alert_suppressed_reason: Optional[str] = None
+    if alert and delivery_event_id and str(t.get("lastAlertDeliveryId") or "") == delivery_event_id:
+        alert_suppressed_reason = "duplicate_delivery_event"
+        log_event(
+            severity="INFO",
+            service="fogmode-evaluator",
+            operation="alert_limit_check",
+            request_id=req_id,
+            outcome="suppressed",
+            fields={
+                "tripId": trip_id,
+                "reason": alert_suppressed_reason,
+                "deliveryId": delivery_event_id,
+                "alertCount": prev_alert_count,
+                "maxAlertsPerTrip": max_alerts_per_trip,
+                "suppressedWhy": why,
+            },
         )
-        if not is_high_priority_override:
-            alert = False
-            why = ""
+        alert = False
+        why = ""
+    elif alert and prev_alert_count >= max_alerts_per_trip:
+        alert_suppressed_reason = "max_alerts_reached"
+        emit_metrics({"AlertSuppressedLimit": 1}, dimensions={"Service": "fogmode-evaluator"})
+        log_event(
+            severity="INFO",
+            service="fogmode-evaluator",
+            operation="alert_limit_check",
+            request_id=req_id,
+            outcome="suppressed",
+            fields={
+                "tripId": trip_id,
+                "reason": alert_suppressed_reason,
+                "alertCount": prev_alert_count,
+                "maxAlertsPerTrip": max_alerts_per_trip,
+                "suppressedWhy": why,
+                "state": effective_state,
+            },
+        )
+        alert = False
+        why = ""
+
     new_alert_count = prev_alert_count + 1 if alert else prev_alert_count
     alert_event_id = f"{trip_id}#{effective_state}#{new_ver}"
     alert_render_state = effective_state
+    prev_alert_snapshot: Optional[Dict[str, Any]] = None
     if alert:
+        prev_alert_snapshot = {
+            "alertCount": prev_alert_count,
+            "alertedState": str(t.get("alertedState", "UNKNOWN")),
+            "lastAlertP": t.get("lastAlertP"),
+            "lastAlertMin": t.get("lastAlertMin"),
+            "lastAlertWhy": t.get("lastAlertWhy"),
+            "lastAlertDisruptionReason": t.get("lastAlertDisruptionReason"),
+            "lastAlertEventId": t.get("lastAlertEventId"),
+            "lastAlertDeliveryId": t.get("lastAlertDeliveryId"),
+            "lastAlertedPlatforms": dict(t.get("lastAlertedPlatforms") or {}),
+            **({"transfers": t.get("transfers")} if is_multi_leg and t.get("transfers") is not None else {}),
+        }
         prev_alerted = str(t.get("alertedState", "UNKNOWN"))
         # If R7 fired an UNKNOWN advisory while state is WATCH/AT_RISK outside the horizon,
         # record alertedState as UNKNOWN (not WATCH/AT_RISK) so a later escalation inside the
@@ -1515,6 +1562,7 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
                 "lastAlertEventId": alert_event_id,
                 "alertCount": new_alert_count,
                 "maxAlertsPerTrip": max_alerts_per_trip,
+                **({"lastAlertDeliveryId": delivery_event_id} if delivery_event_id else {}),
             }
         )
 
@@ -1622,20 +1670,39 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
         upd["lastSnapshotHash"] = prospective_env["dedupHash"]
         upd["lastSnapshotTs"] = snap_ts
 
-    # CLAIM-BEFORE-SEND: commit state with optimistic locking BEFORE publishing SNS
+    # CLAIM-BEFORE-SEND: commit state with optimistic locking (and atomic alertCount < max guard) BEFORE publishing SNS
+    update_names = {f"#{k}": k for k in upd}
+    update_vals: Dict[str, Any] = {**{f":{k}": v for k, v in upd.items()}, ":expected": int(t.get("version", 0))}
+    update_cond = "#version = :expected"
+    if alert:
+        update_names.setdefault("#alertCount", "alertCount")
+        update_vals[":max_alerts"] = max_alerts_per_trip
+        update_cond = "#version = :expected AND (attribute_not_exists(#alertCount) OR #alertCount < :max_alerts)"
     try:
         TRIPS.update_item(
             Key={"tripId": trip_id},
             UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in upd),
-            ConditionExpression="#version = :expected",
-            ExpressionAttributeNames={f"#{k}": k for k in upd},
-            ExpressionAttributeValues=_dec(
-                {**{f":{k}": v for k, v in upd.items()}, ":expected": int(t.get("version", 0))}
-            ),
+            ConditionExpression=update_cond,
+            ExpressionAttributeNames=update_names,
+            ExpressionAttributeValues=_dec(update_vals),
         )
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            return {"tripId": trip_id, "conflict": True}
+            log_event(
+                severity="INFO",
+                service="fogmode-evaluator",
+                operation="trip_update_conflict",
+                request_id=req_id,
+                outcome="conflict",
+                fields={
+                    "tripId": trip_id,
+                    "alertClaimed": alert,
+                    "expectedVersion": int(t.get("version", 0)),
+                    "alertCount": prev_alert_count,
+                    "maxAlertsPerTrip": max_alerts_per_trip,
+                },
+            )
+            return {"tripId": trip_id, "conflict": True, "alert": False, "alertDelivered": False}
         emit_dynamodb_error("TripsTable", "trip_update", exc, service="fogmode-evaluator", request_id=req_id)
         raise
 
@@ -1890,6 +1957,40 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
                 error_category="sns_error",
                 fields={"msg": "sns_publish_failed", "tripId": trip_id, "errorCode": err_code},
             )
+            # Release the claimed notification slot so failed deliveries do not consume the 6-alert cap.
+            if prev_alert_snapshot is not None:
+                rb_names = {f"#{k}": k for k in prev_alert_snapshot}
+                rb_vals: Dict[str, Any] = {
+                    **{f":{k}": v for k, v in prev_alert_snapshot.items()},
+                    ":claimed_evt": alert_event_id,
+                    ":claimed_cnt": new_alert_count,
+                }
+                try:
+                    TRIPS.update_item(
+                        Key={"tripId": trip_id},
+                        UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in prev_alert_snapshot),
+                        ConditionExpression="#lastAlertEventId = :claimed_evt AND #alertCount = :claimed_cnt",
+                        ExpressionAttributeNames=rb_names,
+                        ExpressionAttributeValues=_dec(rb_vals),
+                    )
+                    new_alert_count = prev_alert_count
+                    log_event(
+                        severity="INFO",
+                        service="fogmode-evaluator",
+                        operation="alert_slot_release",
+                        request_id=req_id,
+                        outcome="released",
+                        fields={"tripId": trip_id, "restoredAlertCount": prev_alert_count},
+                    )
+                except Exception as rb_exc:
+                    log_event(
+                        severity="WARN",
+                        service="fogmode-evaluator",
+                        operation="alert_slot_release",
+                        request_id=req_id,
+                        outcome="skipped",
+                        fields={"tripId": trip_id, "errType": type(rb_exc).__name__},
+                    )
 
     if finished_sim:
         _stop_schedule(trip_id, request_id=req_id)
@@ -1945,6 +2046,9 @@ def _handle_evaluation(event: Dict[str, Any], context: Any, *, req_id: Optional[
         "staleMin": round(stale_combined, 1) if stale_combined is not None else None,
         "alert": alert,
         "alertDelivered": alert_delivered,
+        "alertCount": new_alert_count,
+        "maxAlertsPerTrip": max_alerts_per_trip,
+        **({"alertSuppressedReason": alert_suppressed_reason} if alert_suppressed_reason else {}),
         "why": why,
         "overallState": overall_state,
         "historicalContext": historical_ctx,
