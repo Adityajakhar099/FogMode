@@ -4,6 +4,10 @@ Reads the compact JSON artifact built offline by
 `tools/historical_validation/export_priors.py` from strictly `train`-split rows of
 `pjay-in/indian-railways-delays` (`2026-10-10_`, CC BY 4.0).
 
+Supports both schema v1.0 (6-element buckets, raw mean) and v2.0 (7-element buckets with
+recency-weighted Winsorized-Median robust center, train-class prefix hierarchy, and
+level-specific Empirical-Bayes shrinkage).
+
 IMPORTANT:
 - Fail-safe: missing or corrupt artifact returns `available=False` and never raises.
 - Distinct from live data: every response carries `dataKind="HISTORICAL"` and
@@ -35,8 +39,22 @@ def _confidence_tier(n: int) -> str:
     return "INSUFFICIENT"
 
 
+def _train_prefix_bucket(train_no: str) -> str:
+    if not train_no:
+        return "other"
+    if train_no[0] == "0":
+        return "0_special"
+    if train_no.startswith(("12", "22", "20")):
+        return "sf_premium"
+    if train_no[0] in ("1", "2"):
+        return "mail_exp"
+    if train_no[0] in ("5", "6", "7"):
+        return "pass_memu"
+    return "other"
+
+
 def _unpack_bucket(raw: Any) -> Optional[Dict[str, Any]]:
-    """Unpack compact `[count, medianMin, meanMin, p75Min, p90Min, onTimeRate]` list."""
+    """Unpack compact `[count, medianMin, meanMin, p75Min, p90Min, onTimeRate, (winsorizedMeanMin)]`."""
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or len(raw) < 6:
         return None
     try:
@@ -45,6 +63,7 @@ def _unpack_bucket(raw: Any) -> Optional[Dict[str, Any]]:
         return None
     if cnt <= 0:
         return None
+    wmean = raw[6] if len(raw) >= 7 else raw[2]
     return {
         "count": cnt,
         "confidence": _confidence_tier(cnt),
@@ -53,6 +72,7 @@ def _unpack_bucket(raw: Any) -> Optional[Dict[str, Any]]:
         "p75Min": raw[3],
         "p90Min": raw[4],
         "onTimeRate": raw[5],
+        "winsorizedMeanMin": wmean,
     }
 
 
@@ -74,12 +94,35 @@ def _tod_bucket_from_hhmm(sched_hhmm: Optional[str]) -> str:
     return "unknown"
 
 
-def _shrunk_mean(bucket: Mapping[str, Any], parent_mean: float, k: float) -> float:
+def _bucket_center(
+    bucket: Mapping[str, Any],
+    *,
+    alpha_median: float = 0.0,
+    use_winsorized: bool = False,
+) -> Optional[float]:
+    med = bucket.get("medianMin")
+    wmean = bucket.get("winsorizedMeanMin") if use_winsorized else None
+    mean = wmean if (wmean is not None and isfinite(float(wmean))) else bucket.get("meanMin")
+    if mean is None or not isfinite(float(mean)):
+        return float(med) if (med is not None and isfinite(float(med))) else None
+    if med is None or not isfinite(float(med)) or alpha_median <= 0.0:
+        return float(mean)
+    return alpha_median * float(med) + (1.0 - alpha_median) * float(mean)
+
+
+def _shrunk_mean(
+    bucket: Mapping[str, Any],
+    parent_mean: float,
+    k: float,
+    *,
+    alpha_median: float = 0.0,
+    use_winsorized: bool = False,
+) -> float:
     n = int(bucket.get("count") or 0)
-    m = bucket.get("meanMin")
-    if n <= 0 or m is None or not isfinite(float(m)):
+    center = _bucket_center(bucket, alpha_median=alpha_median, use_winsorized=use_winsorized)
+    if n <= 0 or center is None or not isfinite(center):
         return parent_mean
-    return (n * float(m) + k * parent_mean) / (n + k)
+    return (n * center + k * parent_mean) / (n + k)
 
 
 def load_priors(priors_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -140,25 +183,57 @@ def lookup_historical_context(
             "reason": "priors_empty",
         }
 
-    k = float(data.get("shrinkageK") or 5.0)
+    cfg = data.get("estimatorConfig") if isinstance(data.get("estimatorConfig"), dict) else {}
+    alpha_med = float(cfg.get("alphaMedian") or 0.0)
+    use_wmean = bool(cfg.get("useWinsorizedMean", False))
+    k_default = float(data.get("shrinkageK") or 5.0)
+    ks = cfg.get("shrinkageByLevel") if isinstance(cfg.get("shrinkageByLevel"), dict) else {}
+    k_tod = float(ks.get("time_of_day", k_default))
+    k_stn = float(ks.get("station", k_default))
+    k_pref = float(ks.get("train_prefix", k_default))
+    k_tr = float(ks.get("train", k_default))
+    k_rs = float(ks.get("route_stop", k_default))
+
     tno = str(train_no or "").strip()
     stn = str(station_code or "").strip().upper()
     tod = _tod_bucket_from_hhmm(sched_hhmm)
 
-    g_mean = float(overall["meanMin"] or 0.0)
+    g_center = _bucket_center(overall, alpha_median=alpha_med, use_winsorized=use_wmean)
+    g_pred = float(g_center if g_center is not None else (overall["meanMin"] or 0.0))
+
     tod_b = _unpack_bucket((data.get("byTimeOfDay") or {}).get(tod))
-    tod_pred = _shrunk_mean(tod_b, g_mean, k) if tod_b else g_mean
+    tod_pred = (
+        _shrunk_mean(tod_b, g_pred, k_tod, alpha_median=alpha_med, use_winsorized=use_wmean)
+        if tod_b
+        else g_pred
+    )
 
     stn_b = _unpack_bucket((data.get("byStation") or {}).get(stn)) if stn else None
-    stn_pred = _shrunk_mean(stn_b, tod_pred, k) if stn_b else tod_pred
+    stn_pred = (
+        _shrunk_mean(stn_b, tod_pred, k_stn, alpha_median=alpha_med, use_winsorized=use_wmean)
+        if stn_b
+        else tod_pred
+    )
+
+    pref_b = _unpack_bucket((data.get("byTrainPrefix") or {}).get(_train_prefix_bucket(tno))) if tno else None
+    pref_pred = (
+        _shrunk_mean(pref_b, stn_pred, k_pref, alpha_median=alpha_med, use_winsorized=use_wmean)
+        if pref_b
+        else stn_pred
+    )
 
     tr_b = _unpack_bucket((data.get("byTrain") or {}).get(tno)) if tno else None
-    tr_pred = _shrunk_mean(tr_b, stn_pred, k) if tr_b else stn_pred
+    tr_pred = (
+        _shrunk_mean(tr_b, pref_pred, k_tr, alpha_median=alpha_med, use_winsorized=use_wmean)
+        if tr_b
+        else pref_pred
+    )
 
     rs_b = _unpack_bucket((data.get("byRouteStop") or {}).get(f"{tno}@{stn}")) if (tno and stn) else None
 
     if rs_b and rs_b["count"] >= 3:
-        selected, level, pred = rs_b, "route_stop", _shrunk_mean(rs_b, tr_pred, k)
+        selected, level = rs_b, "route_stop"
+        pred = _shrunk_mean(rs_b, tr_pred, k_rs, alpha_median=alpha_med, use_winsorized=use_wmean)
     elif tr_b and tr_b["count"] >= 3:
         selected, level, pred = tr_b, "train", tr_pred
     elif stn_b and stn_b["count"] >= 10:
@@ -166,7 +241,7 @@ def lookup_historical_context(
     elif tod_b and tod_b["count"] >= 1:
         selected, level, pred = tod_b, "time_of_day", tod_pred
     else:
-        selected, level, pred = overall, "overall", g_mean
+        selected, level, pred = overall, "overall", g_pred
 
     out: Dict[str, Any] = {
         "available": True,
