@@ -187,7 +187,9 @@ export default function App() {
 
   const [question, setQuestion] = useState("");
   const [explanation, setExplanation] = useState(null);
+  const [chatMessages, setChatMessages] = useState([]);
   const [explaining, setExplaining] = useState(false);
+  const chatBodyRef = useRef(null);
   const [focusTarget, setFocusTarget] = useState("all");
   const [focusSeq, setFocusSeq] = useState(0);
   const [showRailOverlay, setShowRailOverlay] = useState(true);
@@ -587,6 +589,8 @@ export default function App() {
     setTripId(null);
     setData(null);
     setExplanation(null);
+    setChatMessages([]);
+    setQuestion("");
     setSubStatus(null);
     setOfflineMode(false);
     setHotelsData(null);
@@ -595,18 +599,89 @@ export default function App() {
     setError("");
   };
 
+  useEffect(() => {
+    setChatMessages([]);
+    setExplanation(null);
+    setQuestion("");
+  }, [tripId]);
+
+  useEffect(() => {
+    if (chatBodyRef.current) {
+      chatBodyRef.current.scrollTop = chatBodyRef.current.scrollHeight;
+    }
+  }, [chatMessages, explaining]);
+
   const handleExplain = async (qText) => {
-    if (!tripId) return;
-    const q = qText !== undefined ? qText : question;
+    if (!tripId || explaining) return;
+    const raw = qText !== undefined ? String(qText) : question;
+    const q = raw.trim();
+    if (!q) return;
+
+    const userMsg = {
+      id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      role: "user",
+      text: q,
+      ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    };
+    const nextHistory = [...chatMessages, userMsg].slice(-6).map((m) => ({ role: m.role, text: m.text }));
+    setChatMessages((prev) => [...prev, userMsg]);
+    if (qText === undefined) setQuestion("");
     setExplaining(true);
     try {
-      const res = await api.explainTrip(tripId, q);
+      const res = await api.explainTrip(tripId, q, nextHistory);
       setExplanation(res);
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: "assistant",
+          text: res?.answer || "No live answer was returned.",
+          facts: Array.isArray(res?.facts) ? res.facts : [],
+          engine: res?.engine || "deterministic-grounded",
+          ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        }
+      ]);
     } catch (err) {
       setError(err.message);
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `e-${Date.now()}`,
+          role: "assistant",
+          text: `Sorry, I couldn't reach the journey assistant right now (${err.message}). Please try again.`,
+          isError: true,
+          ts: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        }
+      ]);
     } finally {
       setExplaining(false);
     }
+  };
+
+  const getChatSuggestions = () => {
+    const lastUser = [...chatMessages].reverse().find((m) => m.role === "user");
+    const lastQ = (lastUser?.text || "").toLowerCase();
+    const t1 = activeTrip?.leg1?.train || "Train 1";
+    const t2 = activeTrip?.leg2?.train || "Train 2";
+    const stn = activeTrip?.transferStn || "the interchange";
+    if (!lastUser) {
+      return [
+        "Why this risk?",
+        `Will I catch Train ${t2}?`,
+        "How is the route fog?",
+        `Where can I wait or eat at ${stn}?`
+      ];
+    }
+    if (lastQ.includes("fog") || lastQ.includes("weather") || lastQ.includes("visibility")) {
+      return [`Will I catch Train ${t2}?`, "Show backup trains", "Historical punctuality?", "How many alerts sent?"];
+    }
+    if (lastQ.includes("hotel") || lastQ.includes("eat") || lastQ.includes("wait") || lastQ.includes("food")) {
+      return ["Show backup trains", `Check Train ${t1} status`, "Platform & walking buffer?", "Data freshness?"];
+    }
+    if (lastQ.includes("next") || lastQ.includes("backup") || lastQ.includes("alternative")) {
+      return [`Where can I wait or eat at ${stn}?`, "How is the route fog?", `Check Train ${t2} status`, "How many alerts sent?"];
+    }
+    return ["Show backup trains", "How is the route fog?", `Where can I wait or eat at ${stn}?`, "Historical punctuality?"];
   };
 
   const refreshUserHistory = async () => {
@@ -2888,48 +2963,144 @@ export default function App() {
             </div>
           </section>
 
-          {/* CHAPTER 4: CREATIVE EDITORIAL "ASK FOG MODE" Q&A CONCIERGE WITH ART */}
+          {/* CHAPTER 4: DYNAMIC CONVERSATIONAL "ASK FOG MODE" CHATBOT WITH ART */}
           <section className="dash-flow-section dash-story-chapter">
             <div className="dash-art-panel dash-qa-panel">
               <div className="dash-art-visual">
                 <ConciergeArt />
+                <div className="dash-chat-status-card">
+                  <div className="dash-chat-online">
+                    <span className="dash-chat-dot" aria-hidden="true" />
+                    <strong>Live Journey Assistant</strong>
+                  </div>
+                  <span className="muted" style={{ fontSize: "0.75rem", lineHeight: 1.4 }}>
+                    Connected to live delays for Train {activeTrip.leg1?.train} &amp; {activeTrip.leg2?.train}, Open-Meteo corridor fog, 555k historical priors, and {options.length} backup train{options.length === 1 ? "" : "s"}.
+                  </span>
+                </div>
               </div>
-              <div className="dash-art-content">
-                <span className="dash-section-kicker">CHAPTER 04 · GROUNDED JOURNEY CONCIERGE</span>
-                <h2 style={{ margin: "2px 0 6px", fontSize: "1.28rem", color: "var(--navy)" }}>
-                  <MessageSquare size={18} color="#f22c66" style={{ verticalAlign: "-3px", marginRight: 7 }} />
-                  Ask Fog Mode
-                </h2>
-                <p className="muted" style={{ margin: "0 0 14px", fontSize: "0.84rem" }}>
-                  Get plain-language answers backed directly by your live train delays, route fog visibility, and backup options.
-                </p>
 
-                <div className="chips" style={{ marginBottom: 14 }}>
-                  {["Why this risk?", "Data freshness?", "Next trains?", "How much buffer do I have?"].map((q) => (
-                    <button key={q} className="chip" onClick={() => handleExplain(q)} disabled={explaining}>
+              <div className="dash-art-content">
+                <div className="dash-panel-header" style={{ marginBottom: 8 }}>
+                  <div>
+                    <span className="dash-section-kicker">CHAPTER 04 · INTERACTIVE JOURNEY CHATBOT</span>
+                    <h2 style={{ margin: "2px 0 0", fontSize: "1.26rem", color: "var(--navy)" }}>
+                      <MessageSquare size={18} color="#f22c66" style={{ verticalAlign: "-3px", marginRight: 7 }} />
+                      Ask Fog Mode
+                    </h2>
+                  </div>
+                  {chatMessages.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm dash-nowrap-btn"
+                      onClick={() => {
+                        setChatMessages([]);
+                        setExplanation(null);
+                      }}
+                    >
+                      New Chat
+                    </button>
+                  )}
+                </div>
+
+                {/* Live Scrollable Chat Transcript */}
+                <div className="dash-chat-window" ref={chatBodyRef} role="log" aria-live="polite" aria-label="Fog Mode conversation">
+                  {/* Dynamic Journey Greeting Bubble */}
+                  <div className="chat-msg chat-msg-bot">
+                    <div className="chat-avatar" aria-hidden="true">FM</div>
+                    <div className="chat-bubble chat-bubble-bot">
+                      <div className="chat-bubble-meta">
+                        <strong>Fog Mode Concierge</strong>
+                        <span>Live · {activeTrip.transferStn}</span>
+                      </div>
+                      <p style={{ margin: 0 }}>
+                        Hi! I&apos;m watching <strong>Train {activeTrip.leg1?.train} → {activeTrip.transferStn} → Train {activeTrip.leg2?.train}</strong>{" "}
+                        (current status: <strong>{String(activeTrip.state || "MONITORING").replace("_", " ")}</strong>). Ask me anything in your own words — about catching Train 2, corridor fog, platform changes, backup trains, hotels, food, or Gmail alerts!
+                      </p>
+                    </div>
+                  </div>
+
+                  {chatMessages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`chat-msg ${msg.role === "user" ? "chat-msg-user" : "chat-msg-bot"}`}
+                    >
+                      {msg.role === "assistant" && (
+                        <div className="chat-avatar" aria-hidden="true">FM</div>
+                      )}
+                      <div
+                        className={`chat-bubble ${
+                          msg.role === "user"
+                            ? "chat-bubble-user"
+                            : msg.isError
+                              ? "chat-bubble-bot chat-bubble-error"
+                              : "chat-bubble-bot"
+                        }`}
+                      >
+                        <div className="chat-bubble-meta">
+                          <strong>{msg.role === "user" ? "You" : "Fog Mode"}</strong>
+                          <span>{msg.ts}</span>
+                        </div>
+                        <div style={{ lineHeight: 1.5 }}>{msg.text}</div>
+                        {msg.role === "assistant" && Array.isArray(msg.facts) && msg.facts.length > 0 && (
+                          <details className="chat-facts-box">
+                            <summary>Grounded live telemetry ({msg.facts.length} facts)</summary>
+                            <ul>
+                              {msg.facts.map((f, fi) => (
+                                <li key={fi}>{f}</li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+
+                  {explaining && (
+                    <div className="chat-msg chat-msg-bot">
+                      <div className="chat-avatar" aria-hidden="true">FM</div>
+                      <div className="chat-bubble chat-bubble-bot chat-typing">
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                        <span className="muted" style={{ fontSize: "0.74rem", marginLeft: 4 }}>
+                          Checking live trains &amp; corridor fog...
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Dynamic Context-Aware Suggestion Chips */}
+                <div className="chips" style={{ marginTop: 12, marginBottom: 10 }}>
+                  {getChatSuggestions().map((q) => (
+                    <button key={q} type="button" className="chip" onClick={() => handleExplain(q)} disabled={explaining}>
                       {q}
                     </button>
                   ))}
                 </div>
 
-                <div className="dash-qa-pill">
+                {/* Floating Chat Input Bar */}
+                <form
+                  className="dash-qa-pill"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleExplain();
+                  }}
+                >
                   <input
                     aria-label="Ask Fog Mode a question"
-                    placeholder="Ask anything about your connection, fog, or backup trains..."
+                    placeholder="Type any question — e.g. Will I catch my train? How is fog? Where to eat?"
                     value={question}
                     onChange={(e) => setQuestion(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleExplain()}
                   />
-                  <button className="btn btn-primary btn-sm" onClick={() => handleExplain()} disabled={explaining}>
-                    {explaining ? "Thinking..." : "Ask"}
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={explaining || !question.trim()}
+                  >
+                    {explaining ? "Thinking..." : "Send"}
                   </button>
-                </div>
-
-                {explanation && (
-                  <div className="explain-box dash-qa-answer">
-                    <div style={{ fontWeight: 600, fontSize: "0.88rem", lineHeight: 1.5 }}>{explanation.answer}</div>
-                  </div>
-                )}
+                </form>
               </div>
             </div>
           </section>

@@ -1540,7 +1540,27 @@ def _explain_trip_route(
     rl_key = rate_key or user_id
     rec = _lookup_recommendations(t, user_id=rl_key)
     question = str(body.get("question") or "")[:500]
-    return _resp(200, explain_trip(_clean(t), rec.options, question=question, recommendations=rec.to_dict()))
+    raw_history = body.get("history")
+    history = []
+    if isinstance(raw_history, list):
+        for m in raw_history[-6:]:
+            if isinstance(m, dict) and m.get("text"):
+                history.append(
+                    {
+                        "role": "assistant" if str(m.get("role")) == "assistant" else "user",
+                        "text": str(m.get("text"))[:300],
+                    }
+                )
+    return _resp(
+        200,
+        explain_trip(
+            _clean(t),
+            rec.options,
+            question=question,
+            recommendations=rec.to_dict(),
+            history=history or None,
+        ),
+    )
 
 
 def _tick_trip_route(

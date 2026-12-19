@@ -127,6 +127,9 @@ export const api = {
     return res;
   },
   tickTrip: (id) => req(`/trips/${encodeURIComponent(id)}/tick`, { method: "POST", headers: _tripTokenHeaders(id) }),
-  explainTrip: (id, question) =>
-    req(`/trips/${encodeURIComponent(id)}/explain`, { method: "POST", body: JSON.stringify({ question }) })
+  explainTrip: (id, question, history) =>
+    req(`/trips/${encodeURIComponent(id)}/explain`, {
+      method: "POST",
+      body: JSON.stringify(history && history.length ? { question, history } : { question })
+    })
 };
