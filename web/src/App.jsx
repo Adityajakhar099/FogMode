@@ -296,6 +296,18 @@ export default function App() {
   const liveGap =
     interHalt1 && interHalt2 ? computeJourneyGap(liveSchedArr, liveSchedDep) : null;
 
+  // Keep Step 2 Destination Station valid if Interchange Station changes after loading Train 2
+  useEffect(() => {
+    if (!train2Data) return;
+    if (destChoices.length === 0) {
+      if (destStn) setDestStn("");
+      return;
+    }
+    if (!destChoices.some((h) => h.code === destStn)) {
+      setDestStn(destChoices[destChoices.length - 1].code);
+    }
+  }, [interchangeStn, train2Data, destChoices, destStn]);
+
   const loadTrain1 = async (tnoOverride) => {
     const tno = (tnoOverride ?? train1No).trim();
     if (!tno) return;
@@ -1708,11 +1720,15 @@ export default function App() {
                   </button>
                 </div>
 
-                {!interchangeStn && (
+                {!interchangeStn ? (
                   <p className="muted" style={{ marginTop: 8, marginBottom: 0 }}>
                     Load Train 1 first so we know your interchange station.
                   </p>
-                )}
+                ) : !train2Data ? (
+                  <p className="muted" style={{ marginTop: 8, marginBottom: 0 }}>
+                    Enter Train 2 and click <strong>Load Route</strong> — then choose your exact <strong>Destination Station</strong> so Fog Mode can suggest backup trains from <strong>{interchangeStn}</strong> if you miss Train 2.
+                  </p>
+                ) : null}
 
                 {train2Data && (
                   <>
@@ -1747,14 +1763,24 @@ export default function App() {
                       <>
                         <div className="form-grid">
                           <label>
-                            Final Destination Station
-                            <select value={destStn} onChange={(e) => setDestStn(e.target.value)}>
+                            Boarding Train 2 At (Interchange)
+                            <input
+                              readOnly
+                              value={`${interHalt2.code} — ${interHalt2.name} (Dep ${liveSchedDep}${interHalt2.platform ? ` · PF ${interHalt2.platform}` : ""})`}
+                            />
+                          </label>
+                          <label className="dest-select-highlight">
+                            Destination Station (Where you want to reach)
+                            <select value={destStn} onChange={(e) => setDestStn(e.target.value)} required>
                               {destChoices.map((h) => (
                                 <option key={h.code} value={h.code}>
                                   {h.code} — {h.name} (Arr {hhmm(h.arrival || h.departure)})
                                 </option>
                               ))}
                             </select>
+                            <span className="field-helper-note">
+                              If you miss Train {train2Data.number}, Fog Mode suggests alternative trains from <strong>{interchangeStn} → {destStn || "your destination"}</strong>.
+                            </span>
                           </label>
                         </div>
 
@@ -2577,6 +2603,9 @@ export default function App() {
                     {activeRec?.coverageStatus === "UNAVAILABLE" && (
                       <span className="badge neutral">UNAVAILABLE</span>
                     )}
+                    {options.length > 0 && (
+                      <span className="badge live">{options.length} options for {activeTrip.transferStn} → {activeTrip.destStn}</span>
+                    )}
                     <span className="muted" style={{ fontSize: "0.76rem" }}>
                       Click any train on the platform or card below to select · Check live seat availability &amp; fares on IRCTC
                     </span>
@@ -2613,7 +2642,9 @@ export default function App() {
                         >
                           <div className="dash-backup-top">
                             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                              <span className={`dash-pf-chip ${isSel ? "active" : ""}`}>PF {idx + 1}</span>
+                              <span className={`dash-pf-chip ${isSel ? "active" : ""}`}>
+                                {idx < 3 ? `PF ${idx + 1}` : `#${idx + 1}`}
+                              </span>
                               <span className="dash-backup-time">{opt.depLabel}</span>
                             </div>
                             <span className="badge">

@@ -1417,6 +1417,25 @@ details.diag-box summary {
   margin-top: 2px;
 }
 
+.dest-select-highlight select {
+  border-color: rgba(242, 44, 102, 0.45);
+  background: #fff9fb;
+}
+
+[data-theme="dark"] .dest-select-highlight select {
+  border-color: rgba(242, 44, 102, 0.58);
+  background: #171a48;
+}
+
+.field-helper-note {
+  display: block;
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--muted);
+  margin-top: 4px;
+  line-height: 1.35;
+}
+
 .stay-card-danger {
   border-color: #fca5a5;
   background: #fffafa;
